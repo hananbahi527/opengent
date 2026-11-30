@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import type { NativeToolsStatus, ScopedServerView, ScopedToolView } from "$lib/ipc/commands";
+import { activeBuiltins, displayPath, isBuiltinCall, nativeSource, nativeView, NATIVE_SERVER_ID, withToolPolicy } from "./native";
+import { snapshotAccess } from "$features/mcp/permissions";
+
+const status: NativeToolsStatus = {
+  enabled: true,
+  server_id: NATIVE_SERVER_ID,
+  name: "Native tools",
+  workspaces_dir: "/tmp/w",
+  max_folders: 16,
+  tools: [
+    { name: "read_file", exposed: "read_file", title: "Read file", description: null, policy: "always_allow", access: "read_only", changed: false },
+    { name: "write_file", exposed: "write_file", title: "Write file", description: null, policy: "always_allow", access: "modify", changed: false },
+  ],
+};
+
+const tool = (name: string, over: Partial<ScopedToolView> = {}): ScopedToolView => ({
+  name,
+  in_scope: true,
+  policy: "always_allow",
+  overridden: false,
+  ceiling: false,
+  changed: false,
+  ...over,
+});
+
+const view = (over: Partial<ScopedServerView> = {}): ScopedServerView => ({
+  server_id: NATIVE_SERVER_ID,
+  in_scope: true,
+  default_policy: null,
+  tools: [tool("read_file"), tool("write_file", { policy: "block" })],
+  ...over,
+});
+
+describe("native tools", () => {
+  it("counts only offered built-ins", () => {
+    expect(activeBuiltins(view())).toBe(1);
+    expect(activeBuiltins(view({ in_scope: false }))).toBe(0);
+    expect(activeBuiltins(view({ tools: [tool("read_file", { ceiling: true })] }))).toBe(0);
+    expect(activeBuiltins(undefined)).toBe(0);
+  });
+
+  it("finds the built-in view among MCP ones", () => {
+    expect(nativeView([{ ...view(), server_id: "fs" }, view()])?.server_id).toBe(NATIVE_SERVER_ID);
+    expect(nativeView(undefined)).toBeUndefined();
+  });
+
+  it("recognizes built-in calls by unprefixed name and label", () => {
+    expect(isBuiltinCall({ name: "read_file", tool: "read_file", server: "Native tools" }, status)).toBe(true);
+    expect(isBuiltinCall({ name: "fs__read_file", tool: "read_file", server: "Native tools" }, status)).toBe(false);
+    expect(isBuiltinCall({ name: "read_file", tool: "read_file", server: "Native tools" }, null)).toBe(false);
+  });
+
+  it("starts agents with write tools at Ask", () => {
+    const access = snapshotAccess(nativeSource(status));
+    expect(access.server_id).toBe(NATIVE_SERVER_ID);
+    expect(access.policies).toEqual({ read_file: "always_allow", write_file: "ask" });
+  });
+
+  it("keeps a tool disabled in Settings off for a new agent", () => {
+    const blocked = { ...status, tools: status.tools.map((t) => (t.name === "write_file" ? { ...t, policy: "block" as const } : t)) };
+    expect(snapshotAccess(nativeSource(blocked)).policies.write_file).toBe("block");
+  });
+
+  it("sets and resets per-tool policies without touching the input", () => {
+    const base = { read_file: "ask" as const };
+    expect(withToolPolicy(base, "write_file", "block")).toEqual({ read_file: "ask", write_file: "block" });
+    expect(withToolPolicy(base, "read_file", null)).toEqual({});
+    expect(base).toEqual({ read_file: "ask" });
+  });
+});
+
+describe("displayPath", () => {
+  it("drops the Windows verbatim prefix", () => {
+    expect(displayPath("\\\\?\\C:\\Users\\me\\Docs")).toBe("C:\\Users\\me\\Docs");
+    expect(displayPath("\\\\?\\UNC\\server\\share\\x")).toBe("\\\\server\\share\\x");
+  });
+  it("leaves other paths alone", () => {
+    expect(displayPath("/Users/me/Docs")).toBe("/Users/me/Docs");
+    expect(displayPath("C:\\Users\\me")).toBe("C:\\Users\\me");
+    expect(displayPath("\\\\server\\share")).toBe("\\\\server\\share");
+  });
+});

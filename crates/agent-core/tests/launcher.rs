@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use agent_core::agent::launcher::{launch, RunParams, RunServices, RunStarted, MAX_PROMPT_CHARS};
 use agent_core::agent::{RunCoordinator, RunSink};
-use agent_core::agents::{AgentInput, ModelRef};
+use agent_core::agents::{AgentInput, AgentServerAccess, ModelRef};
 use agent_core::config::{product, resolve_data_root};
-use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload};
-use agent_core::mcp::{McpManager, McpStore};
+use agent_core::domain::{ChatId, ContentBlock, Role, RunEvent, RunEventPayload, ToolPolicy};
+use agent_core::mcp::{ChatToolOverrides, McpManager, McpStore};
+use agent_core::native::{NativeTools, NATIVE_SERVER_ID};
 use agent_core::providers::capabilities::ImageSupport;
 use agent_core::providers::registry::{
     ProviderInput, ProviderKind, ProviderStore, TlsMode, SIMULATED_PROVIDER_ID,
@@ -23,6 +24,8 @@ use agent_core::storage::chats as repo;
 use agent_core::storage::{AttachmentStore, Db, MessageStatus, StoredMessage};
 use agent_core::Error;
 use tokio::sync::Notify;
+
+mod common;
 
 const SIMULATED_MODEL: &str = "simulated-1";
 
@@ -70,6 +73,7 @@ fn harness() -> Harness {
         ),
         coordinator: RunCoordinator::new(4, runtime),
         settings: Arc::new(settings),
+        native: Arc::new(NativeTools::new(&data_root)),
     };
     Harness { services, root }
 }
@@ -339,4 +343,280 @@ async fn agent_chat_ignores_caller_model() {
     let stored = messages(&db, chat.id).await;
     assert_eq!(stored[1].status, MessageStatus::Complete);
     assert!(text_of(&stored[1]).contains(SIMULATED_MODEL));
+}
+
+const WRITE_CALL: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"notes/hi.txt\",\"content\":\"hello\"}"}}]},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+const DONE_TEXT: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+
+/// An OpenAI-compatible provider pointed at a scripted mock; returns its model ref and the
+/// captured requests.
+async fn scripted(
+    h: &Harness,
+    responses: Vec<&'static str>,
+) -> (ModelRef, tokio::sync::oneshot::Receiver<Vec<String>>) {
+    let (origin, requests) = common::serve_many(responses).await;
+    let p = h
+        .services
+        .providers
+        .save(ProviderInput {
+            id: None,
+            name: "Mock".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: format!("{origin}/v1"),
+            default_model: Some("mock".into()),
+            api_key: None,
+            include_usage: false,
+            context_window: Some(32_000),
+            model_context_windows: HashMap::new(),
+            tls_mode: TlsMode::System,
+            tls_ca_pem: None,
+            image_support: ImageSupport::Never,
+            hidden_models: Vec::new(),
+        })
+        .unwrap();
+    (
+        ModelRef {
+            provider_id: p.id,
+            model: "mock".into(),
+        },
+        requests,
+    )
+}
+
+fn enable_native(h: &Harness) {
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": { "enabled": true } }))
+        .unwrap();
+}
+
+fn offered_tools(raw: &str) -> Vec<String> {
+    common::request_json(raw)["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tools_work_without_any_mcp_server() {
+    let h = harness();
+    enable_native(&h);
+    let db = h.services.db.clone();
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![WRITE_CALL, DONE_TEXT]).await;
+    let sink = Collector::default();
+    launch(
+        &h.services,
+        params(chat.id, Some(model), "write a note"),
+        sink.clone(),
+        sink.on_prepared(),
+    )
+    .await
+    .unwrap();
+    sink.wait().await;
+
+    let requests = requests.await.unwrap();
+    let offered = offered_tools(&requests[0]);
+    for t in [
+        "read_file",
+        "list_files",
+        "preview_data",
+        "write_file",
+        "edit_file",
+    ] {
+        assert!(
+            offered.iter().any(|o| o == t),
+            "{t} not offered: {offered:?}"
+        );
+    }
+    let system = common::request_json(&requests[0])["messages"][0]["content"].to_string();
+    assert!(system.contains("built-in native tools"), "{system}");
+    let file = h
+        .services
+        .native
+        .workspace_path(chat.id)
+        .join("notes/hi.txt");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "hello");
+    assert!(h
+        .services
+        .native
+        .workspace_path(chat.id)
+        .join("inputs")
+        .is_dir());
+
+    let stored = messages(&db, chat.id).await;
+    let result = stored
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("tool result stored");
+    assert!(!result.1, "{:?}", result.0);
+    assert!(result.0.to_string().contains("notes/hi.txt"));
+    assert_eq!(stored.last().unwrap().status, MessageStatus::Complete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tools_are_offered_only_where_allowed() {
+    let h = harness();
+    let db = h.services.db.clone();
+    let run = |model: ModelRef, chat: ChatId| {
+        let sink = Collector::default();
+        let services = h.services.clone();
+        async move {
+            launch(
+                &services,
+                params(chat, Some(model), "hi"),
+                sink.clone(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            sink.wait().await;
+        }
+    };
+
+    // Off in Settings (the default).
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    run(model, chat.id).await;
+    assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
+
+    // On in Settings, but turned off in this chat.
+    enable_native(&h);
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let id = chat.id;
+    db.call(move |c| {
+        let mut o = ChatToolOverrides::default();
+        o.set_server_off(NATIVE_SERVER_ID, true);
+        repo::set_tool_overrides(c, id, &o)
+    })
+    .await
+    .unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    run(model, chat.id).await;
+    assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
+
+    // An agent without a `builtin:native` entry.
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let default_model = model.clone();
+    let chat = db
+        .call(move |c| {
+            let agent = agents_repo::save_agent(
+                c,
+                AgentInput {
+                    id: None,
+                    name: "Plain".into(),
+                    description: String::new(),
+                    default_model,
+                    fallback_model: None,
+                    system_prompt: String::new(),
+                    servers: Vec::new(),
+                },
+            )?;
+            repo::create_chat_with(c, "t", Some(agent.id), None)
+        })
+        .await
+        .unwrap();
+    run(model, chat.id).await;
+    assert!(offered_tools(&requests.await.unwrap()[0]).is_empty());
+    assert!(!h.services.native.workspace_path(chat.id).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_disabled_in_settings_stays_off_in_every_chat_and_agent() {
+    let h = harness();
+    h.services
+        .settings
+        .update(&serde_json::json!({ "native_tools": {
+            "enabled": true,
+            "tool_policies": { "write_file": "block" }
+        } }))
+        .unwrap();
+    let db = h.services.db.clone();
+    let run = |model: ModelRef, chat: ChatId| {
+        let sink = Collector::default();
+        let services = h.services.clone();
+        async move {
+            launch(
+                &services,
+                params(chat, Some(model), "hi"),
+                sink.clone(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            sink.wait().await;
+        }
+    };
+    let assert_ceiling = |raw: &str| {
+        let offered = offered_tools(raw);
+        assert!(!offered.iter().any(|t| t == "write_file"), "{offered:?}");
+        assert!(offered.iter().any(|t| t == "read_file"), "{offered:?}");
+        let system = common::request_json(raw)["messages"][0]["content"].to_string();
+        assert!(system.contains("write_file"), "named as disabled: {system}");
+    };
+
+    // A chat that allows it itself.
+    let chat = db.call(|c| repo::create_chat(c, "t")).await.unwrap();
+    let id = chat.id;
+    db.call(move |c| {
+        let mut o = ChatToolOverrides::default();
+        o.set_tool(
+            NATIVE_SERVER_ID,
+            "write_file",
+            Some(ToolPolicy::AlwaysAllow),
+        );
+        repo::set_tool_overrides(c, id, &o)
+    })
+    .await
+    .unwrap();
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    run(model, chat.id).await;
+    assert_ceiling(&requests.await.unwrap()[0]);
+
+    // An agent that allows it itself.
+    let (model, requests) = scripted(&h, vec![DONE_TEXT]).await;
+    let default_model = model.clone();
+    let chat = db
+        .call(move |c| {
+            let agent = agents_repo::save_agent(
+                c,
+                AgentInput {
+                    id: None,
+                    name: "Writer".into(),
+                    description: String::new(),
+                    default_model,
+                    fallback_model: None,
+                    system_prompt: String::new(),
+                    servers: vec![AgentServerAccess {
+                        server_id: NATIVE_SERVER_ID.into(),
+                        tools: None,
+                        default_policy: Some(ToolPolicy::AlwaysAllow),
+                        policies: [("write_file".to_owned(), ToolPolicy::AlwaysAllow)].into(),
+                    }],
+                },
+            )?;
+            repo::create_chat_with(c, "t", Some(agent.id), None)
+        })
+        .await
+        .unwrap();
+    run(model, chat.id).await;
+    assert_ceiling(&requests.await.unwrap()[0]);
 }

@@ -57,6 +57,12 @@ base64 = "0.22.1"
 # lockfile via rmcp; `clock` adds the OS time-zone lookup.
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 
+[target.'cfg(unix)'.dependencies]
+# Native file tools: `O_NONBLOCK` so opening a FIFO can't hang a tool worker that holds the
+# workspace lock, and macOS `copyfile` to keep a replaced file's ACL. Already in the
+# lockfile via several crates (tokio, getrandom, ...); new only as a direct dependency.
+libc = "=0.2.191"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"], optional = true }
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"], optional = true }

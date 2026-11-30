@@ -1,0 +1,49 @@
+// Built-in native tools as the UI sees them. Rust (`agent-core/src/native`) owns them and
+// enforces every permission; these helpers only adapt them to the MCP-shaped permission UI.
+import type { NativeToolsStatus, ScopedServerView, ToolCallInfo, ToolInfo, ToolPolicy } from "$lib/ipc/commands";
+
+/** Reserved server id of the built-in tools in chat overrides and agent access. */
+export const NATIVE_SERVER_ID = "builtin:native";
+
+/** What the permission helpers need from a tool server (an MCP server view or the built-ins). */
+export type ToolSource = { id: string; tools: ToolInfo[] };
+
+export function nativeSource(status: NativeToolsStatus): ToolSource {
+  return { id: status.server_id, tools: status.tools };
+}
+
+export function nativeView(views: ScopedServerView[] | undefined): ScopedServerView | undefined {
+  return views?.find((v) => v.server_id === NATIVE_SERVER_ID);
+}
+
+/** Settings → Native tools per-tool policies with one tool set, or reset to the default (`null`). */
+export function withToolPolicy(
+  policies: Partial<Record<string, ToolPolicy>>,
+  name: string,
+  policy: ToolPolicy | null,
+): Record<string, ToolPolicy> {
+  const next = { ...policies } as Record<string, ToolPolicy>;
+  if (policy === null) delete next[name];
+  else next[name] = policy;
+  return next;
+}
+
+/** Built-in tools a scope's runs are offered: none when off in Settings or in the scope. */
+export function activeBuiltins(view: ScopedServerView | undefined): number {
+  if (!view?.in_scope) return 0;
+  return view.tools.filter((t) => t.in_scope && !t.ceiling && t.policy !== "block").length;
+}
+
+/** Built-ins are exposed under their own name (no `server__` prefix) and labeled with
+ * the built-in display name. */
+export function isBuiltinCall(call: Pick<ToolCallInfo, "name" | "tool" | "server">, status: NativeToolsStatus | null): boolean {
+  return status !== null && call.server === status.name && call.name === call.tool;
+}
+
+/** A path as the user knows it: Windows canonical paths come back verbatim (`\\?\C:\…`,
+ * `\\?\UNC\server\share\…`); drop that prefix for display only. */
+export function displayPath(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return "\\\\" + path.slice(8);
+  if (path.startsWith("\\\\?\\")) return path.slice(4);
+  return path;
+}
