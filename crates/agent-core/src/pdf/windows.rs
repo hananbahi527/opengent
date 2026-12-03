@@ -4,7 +4,7 @@
 
 use windows::core::{Error as WinError, Result as WinResult, HRESULT};
 use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
-use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder};
+use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder, BitmapInterpolationMode};
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::UI::Color;
@@ -17,8 +17,6 @@ use crate::Result;
 const WRONG_PASSWORD: HRESULT = HRESULT(0x8007_052B_u32 as i32);
 /// `E_OUTOFMEMORY`: an encoded page that does not fit a WinRT buffer.
 const E_OUTOFMEMORY: HRESULT = HRESULT(0x8007_000E_u32 as i32);
-/// `E_INVALIDARG`: the renderer did not return usable bitmap dimensions.
-const E_INVALIDARG: HRESULT = HRESULT(0x8007_0057_u32 as i32);
 
 pub(super) struct WinRtRasterizer;
 
@@ -101,15 +99,16 @@ fn render_page(
 ) -> Result<PageImage> {
     let page = doc.GetPage(index).map_err(|_| corrupt())?;
     let result = (|| {
-        // `Size` is the page as displayed. Both destination edges are set so the bitmap
-        // can never exceed the target on either axis.
+        // `Size` is the page as displayed. Request the target dimensions from
+        // Windows.Data.Pdf, then inspect and enforce the encoded dimensions in
+        // `constrain_png()` because high-DPI systems may return a larger bitmap.
         let size = page.Size().map_err(|_| corrupt())?;
         let (width, height, _) = target
             .fit(size.Width.into(), size.Height.into())
             .ok_or_else(corrupt)?;
         let win = |e: WinError| failed(e.code());
         let png = render_png(&page, width, height).map_err(win)?;
-        let png = constrain_png(png, target).map_err(win)?;
+        let png = constrain_png(png, width, height).map_err(win)?;
         let bytes = read_all(&png).map_err(win)?;
         if bytes.len() <= opts.jpeg_over_bytes {
             return Ok(PageImage {
@@ -132,15 +131,13 @@ fn render_page(
 /// needed, before storing it or re-encoding it as JPEG.
 fn constrain_png(
     png: InMemoryRandomAccessStream,
-    target: Target,
+    width: u32,
+    height: u32,
 ) -> WinResult<InMemoryRandomAccessStream> {
     png.Seek(0)?;
     let decoder = BitmapDecoder::CreateAsync(&png)?.join()?;
-    let (width, height) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
-    let Some((scaled_width, scaled_height)) = target.fit_pixels(width, height) else {
-        return Err(WinError::from(E_INVALIDARG));
-    };
-    if (scaled_width, scaled_height) == (width, height) {
+    let (pixel_width, pixel_height) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
+    if (width, height) == (pixel_width, pixel_height) {
         return Ok(png);
     }
 
@@ -150,9 +147,11 @@ fn constrain_png(
     let out = InMemoryRandomAccessStream::new()?;
     let encoder = BitmapEncoder::CreateForTranscodingAsync(&out, &decoder)?.join()?;
     let transform = encoder.BitmapTransform()?;
-    transform.SetScaledWidth(scaled_width)?;
-    transform.SetScaledHeight(scaled_height)?;
+    transform.SetScaledWidth(width)?;
+    transform.SetScaledHeight(height)?;
+    transform.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
     encoder.FlushAsync()?.join()?;
+    drop(transform);
     drop(encoder);
     drop(decoder);
     out.Seek(0)?;

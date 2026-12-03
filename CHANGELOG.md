@@ -14,10 +14,6 @@ under *Unreleased*.
 
 ## Unreleased
 
-### Fixed
-
-- **Platform**: Windows PDF page images now stay within their requested dimensions and pixel limit on high-DPI displays.
-
 ### Added
 
 - **Platform**: An `opengent` command line for headless use: list models and MCP connections,
@@ -68,6 +64,9 @@ under *Unreleased*.
   command-line runs as well as schedules.
 
 ### Fixed
+
+- **Platform**: Windows PDF page images now stay within their requested dimensions and pixel
+  limit on high-DPI displays.
 
 - **Chat**: A reply stopped because nobody was listening any more (for example the window
   went away mid-reply) is now saved as stopped rather than interrupted.
