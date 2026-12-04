@@ -106,6 +106,20 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO attachment_pages_cascade SELECT * FROM attachment_pages;
     DROP TABLE attachment_pages;
     ALTER TABLE attachment_pages_cascade RENAME TO attachment_pages;",
+    // v6: a plain chat's native tool folders (JSON `NativeToolsConfig`; NULL = none).
+    "ALTER TABLE chats ADD COLUMN native_tools TEXT;",
+    // v7: artifacts (charts) created by built-in tools; the payload is the validated spec
+    // as JSON, bounded by `storage::artifacts::MAX_PAYLOAD_BYTES`.
+    "CREATE TABLE artifacts (
+        id         TEXT PRIMARY KEY,
+        chat_id    TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        kind       TEXT NOT NULL,
+        version    INTEGER NOT NULL,
+        title      TEXT NOT NULL,
+        payload    TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX artifacts_by_chat ON artifacts(chat_id);",
 ];
 
 /// The schema version this build creates and understands.
@@ -243,5 +257,60 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM attachment_pages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pages, 0, "pages cascade");
+    }
+
+    /// A v5 database gains the chats' native tool column; existing chats read as unset.
+    #[test]
+    fn v6_upgrades_a_database_stopped_at_v5() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(5).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c', 't', 0, 0)",
+            [],
+        )
+        .unwrap();
+        apply(&mut conn).unwrap();
+        let native: Option<String> = conn
+            .query_row("SELECT native_tools FROM chats WHERE id = 'c'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(native, None);
+        assert_eq!(version(&conn).unwrap(), latest());
+    }
+
+    /// A v6 database gains the artifacts table, which cascades with its chat.
+    #[test]
+    fn v7_upgrades_a_database_stopped_at_v6() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(6).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO chats (id, title, created_at, updated_at) VALUES ('c', 't', 0, 0)",
+            [],
+        )
+        .unwrap();
+        apply(&mut conn).unwrap();
+        assert_eq!(version(&conn).unwrap(), 7);
+        conn.execute(
+            "INSERT INTO artifacts (id, chat_id, kind, version, title, payload, created_at)
+             VALUES ('a', 'c', 'chart', 1, 't', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM chats WHERE id = 'c'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "artifacts cascade with their chat");
     }
 }

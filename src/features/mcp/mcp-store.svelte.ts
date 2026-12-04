@@ -15,6 +15,8 @@ import {
   type ToolPolicy,
   type ToolSettings,
 } from "$lib/ipc/commands";
+import { activeBuiltins, nativeView } from "$features/native/native";
+import { ARTIFACTS_SERVER_ID } from "$features/artifacts/artifacts";
 
 /** Scopes whose views are kept fresh on `mcp-changed` (most recent last). */
 const MAX_TRACKED_SCOPES = 8;
@@ -99,7 +101,8 @@ class McpStore {
     }
   }
 
-  /** Tools a scope's runs are offered: connected, enabled, in scope and not disabled. */
+  /** Tools a scope's runs are offered: connected, enabled, in scope and not disabled —
+   * plus the built-in tools (native, artifacts) when they are on. */
   activeToolCountFor(scope: PermissionScope): number {
     const views = this.scopedFor(scope);
     if (!views) return this.activeToolCount;
@@ -108,7 +111,7 @@ class McpStore {
       .reduce((n, s) => {
         const v = views.find((x) => x.server_id === s.id);
         return n + (v?.in_scope ? v.tools.filter((t) => t.in_scope && t.policy !== "block").length : 0);
-      }, 0);
+      }, activeBuiltins(nativeView(views)) + activeBuiltins(nativeView(views, ARTIFACTS_SERVER_ID)));
   }
 
   private async scopedRun<T>(scope: PermissionScope, p: Promise<T>): Promise<T> {

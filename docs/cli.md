@@ -161,8 +161,10 @@ The command line has no permission settings of its own. It applies what the app 
 
 "On a terminal" means stdin and stderr are both terminals and `--json` isn't used. A prompt
 shows the server, the tool and its arguments with control characters removed; if the
-arguments are too long to show in full, it says how much is hidden. A prompt left unanswered
-is denied after 15 minutes.
+arguments are too long to show in full, it says how much is hidden. A `run_command` call is
+always shown in full, since a hidden part of a command could do anything; one whose
+arguments are longer than 20,000 characters is denied without a prompt. A prompt left
+unanswered is denied after 15 minutes.
 
 Two rules keep an unattended run from doing more than you approved:
 
@@ -188,6 +190,37 @@ the agent's own servers and tools, so they don't take these options.
 
 Only the servers a run can use are started, and they get 30 seconds to connect. One that
 isn't ready is left out with a warning on stderr and the run goes on without its tools.
+
+**Native tools.** The built-in file tools (`read_file`, `write_file`, …) are offered when
+they are turned on in the app's *Settings → Native tools*, under the same rules: a chat uses
+them unless its ⚒ Tools menu turns them off, an agent only if it was given them, and each
+tool's *Allow* / *Ask* / *Disable* applies as in the table above (a tool disabled in
+*Settings → Native tools* stays off for every chat and agent). They work in the chat's
+workspace and the folders granted in the app; folders can't be granted from the command
+line. `--mcp`, `--tool` and `--no-mcp` select MCP connections only and leave native tools as
+the chat has them.
+
+**Commands.** `run_command` follows the app's stored settings too: it is offered only when
+native tools are on and *Run commands without a sandbox* is turned on in the app's
+*Settings → Native tools* (while no sandbox is available), and it asks before each command
+unless its permission is *Allow*. The command line can't turn that switch on — it needs the
+app's confirmation dialog — and has no options for it. Commands run in the chat's
+workspace, and every process a command starts is stopped when it finishes, times out, or
+the run is interrupted (Ctrl-C).
+
+**Charts.** The built-in `create_chart` tool (*Settings → Artifacts*, on by default) follows
+the same rules. A terminal can't draw the chart, so stderr gets a `[chart]` line with its
+title and each series' range:
+
+```text
+[tool] Artifacts/create_chart
+[chart] Quarterly sales (open the chat in the app to see it)
+  - 2026: 4 point(s), min 140 USD, max 190 USD
+```
+
+The chart is saved with the chat, so it appears when you open the chat in the app. With
+`--json`, the `tool_result` event's `content` has the summary as a `text` part and an
+`{"type": "artifact", "id", "kind": "chart", "version", "title"}` part.
 
 ## Scripting
 
@@ -303,6 +336,7 @@ The command line and the app can run at the same time, and so can several comman
 | `a reply is still being generated in this chat` | Wait for it, or stop it in the app. If a process was killed mid-reply while another kept running, the chat stays busy until every `opengent` process and the app have exited and one starts again |
 | `the database was created by a newer version` | Update the binary (see [Install](#install)) |
 | `the database is in use by an older version` | The running app (or another `opengent`) is older than this binary. Close it, or update it |
+| `denied run_command: its arguments are … characters, too long to review in full here` | The command is longer than a terminal prompt shows in full (20,000 characters), so it can't be approved from the command line |
 | `denied <server>/<tool>: it needs approval and nobody can answer here` | The tool is set to *Ask* and the run isn't on a terminal. Set it to *Allow* in the app, or run it in a terminal without `--json` |
 | `<tool> is set to Allow, but its definition changed or was never reviewed in the app` | Open Connections in the app and review the tool; the command line can't approve a changed definition |
 | `warning: <server> isn't connected (…)` | The reason is in the parentheses. For `sign in to it in the app`, sign in there — the command line can't open a browser sign-in |

@@ -5,8 +5,11 @@
   import { ScrollPin } from "$lib/scroll-pin.svelte";
   import { copyText } from "$lib/clipboard";
   import ToolCallCard from "./ToolCallCard.svelte";
+  import ArtifactView from "$features/artifacts/ArtifactView.svelte";
+  import { artifactRefs } from "$features/artifacts/artifacts";
 
-  let { turn, model, onretry }: { turn: AssistantTurn; model: string; onretry: () => void } = $props();
+  let { turn, chatId, model, onretry }: { turn: AssistantTurn; chatId: string; model: string; onretry: () => void } =
+    $props();
 
   const phaseLabel: Record<AssistantTurn["phase"], string> = {
     queued: "Queued",
@@ -140,7 +143,12 @@
           {@const partial = partialAt(i)}
           <div class="markdown" {@attach markdownView(seg.text, { partial, caret: last, deferred: last })}></div>
         {:else if seg.kind === "tool"}
-          <ToolCallCard segment={seg} runId={turn.runId} />
+          <ToolCallCard segment={seg} runId={turn.runId} {chatId} />
+          {#if !seg.isError}
+            {#each artifactRefs(seg.content) as ref (ref.id)}
+              <ArtifactView {chatId} {ref} />
+            {/each}
+          {/if}
         {/if}
       {/each}
       {#if live && !fullText && turn.segments.every((s) => s.kind !== "tool")}

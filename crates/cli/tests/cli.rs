@@ -565,7 +565,9 @@ where
 struct McpState {
     tools: Vec<serde_json::Value>,
     calls: Vec<String>,
-    requests: usize,
+    /// `initialize` handshakes: every new client (each CLI process) sends one first. Raw
+    /// request counts would race with a client's background stream `GET` after connecting.
+    sessions: usize,
 }
 
 /// A Streamable HTTP MCP server answering with plain JSON.
@@ -584,7 +586,6 @@ async fn mcp_mock(tools: &[&str]) -> (String, Arc<Mutex<McpState>>) {
     }));
     let s = Arc::clone(&state);
     let origin = serve(move |req| {
-        s.lock().unwrap().requests += 1;
         if req.method != "POST" {
             return ("405 Method Not Allowed".into(), String::new());
         }
@@ -593,11 +594,14 @@ async fn mcp_mock(tools: &[&str]) -> (String, Arc<Mutex<McpState>>) {
             return ("202 Accepted".into(), String::new());
         };
         let result = match msg["method"].as_str().unwrap_or("") {
-            "initialize" => serde_json::json!({
+            "initialize" => {
+                s.lock().unwrap().sessions += 1;
+                serde_json::json!({
                 "protocolVersion": msg["params"]["protocolVersion"],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mock", "version": "1"},
-            }),
+                })
+            }
             "tools/list" => serde_json::json!({"tools": s.lock().unwrap().tools}),
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("").to_owned();
@@ -617,6 +621,24 @@ async fn mcp_mock(tools: &[&str]) -> (String, Arc<Mutex<McpState>>) {
 
 /// Tool names offered in each completion request the mock model received.
 type Offered = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// The MCP tools among offered names: built-ins (the artifact tools are on by default)
+/// aren't governed by the CLI's server selection.
+fn mcp_offered(names: &[String]) -> Vec<String> {
+    names.iter().filter(|n| n.contains("__")).cloned().collect()
+}
+
+/// Arguments the mock model sends: a valid chart for `create_chart`, `{"text":"hi"}` otherwise.
+fn mock_arguments(tool: &str) -> String {
+    if tool == "create_chart" {
+        serde_json::json!({ "type": "bar", "title": "Sales", "series": [
+            { "name": "EU", "points": [{ "x": "Q1", "y": 3 }, { "x": "Q2", "y": 5 }] }
+        ] })
+        .to_string()
+    } else {
+        r#"{"text":"hi"}"#.to_owned()
+    }
+}
 
 /// OpenAI-compatible model: after a tool result it answers "done"; otherwise it calls the
 /// tool named by `call <name>` in the prompt when that tool is offered.
@@ -648,7 +670,7 @@ async fn model_mock() -> (String, Offered) {
             match tools.iter().find(|t| prompt.contains(&format!("call {t}"))) {
                 Some(t) => format!(
                     "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                    serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":t,"arguments":"{\"text\":\"hi\"}"}}]},"finish_reason":null}]}),
+                    serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":t,"arguments":mock_arguments(t)}}]},"finish_reason":null}]}),
                     serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                 ),
                 None => text("no tool"),
@@ -959,7 +981,7 @@ async fn selection_limits_servers_and_tools_and_is_stored_on_the_chat() {
     let other_id = app
         .server("other", &other_url, ToolPolicy::AlwaysAllow)
         .await;
-    let other_requests = other.lock().unwrap().requests;
+    let other_sessions = other.lock().unwrap().sessions;
     let model = app.model();
 
     let o = app
@@ -974,7 +996,7 @@ async fn selection_limits_servers_and_tools_and_is_stored_on_the_chat() {
         ])
         .await;
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    let offered = app.offered.lock().unwrap().last().cloned().unwrap();
+    let offered = mcp_offered(app.offered.lock().unwrap().last().unwrap());
     assert_eq!(
         offered,
         vec!["mock__echo".to_string()],
@@ -985,8 +1007,8 @@ async fn selection_limits_servers_and_tools_and_is_stored_on_the_chat() {
         "the model couldn't call add"
     );
     assert_eq!(
-        other.lock().unwrap().requests,
-        other_requests,
+        other.lock().unwrap().sessions,
+        other_sessions,
         "unselected: not contacted"
     );
     let chat = chat_of(&o);
@@ -1030,7 +1052,7 @@ async fn selection_limits_servers_and_tools_and_is_stored_on_the_chat() {
         ])
         .await;
     assert!(tool_statuses(&events(&o)).is_empty());
-    assert!(app.offered.lock().unwrap().last().unwrap().is_empty());
+    assert!(mcp_offered(app.offered.lock().unwrap().last().unwrap()).is_empty());
 
     // Selection can't widen anything.
     app.mcp.set_policy(&id, "add", ToolPolicy::Block);
@@ -1117,4 +1139,76 @@ async fn an_interrupt_while_connecting_stops_before_anything_is_stored() {
         .await
         .unwrap();
     assert!(chats.is_empty(), "nothing was stored");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tools_run_under_the_stored_settings() {
+    let app = App::new().await;
+    let model = app.model();
+    // Off by default: no native tool is offered (only the artifact tools).
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call list_files"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(tool_statuses(&events(&o)).is_empty());
+    assert_eq!(
+        app.offered.lock().unwrap()[0],
+        vec!["create_chart".to_string()]
+    );
+
+    SettingsStore::load(&app.r.root)
+        .unwrap()
+        .update(&serde_json::json!({ "native_tools": { "enabled": true } }))
+        .unwrap();
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call list_files"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(tool_statuses(&events(&o)), vec![ToolCallStatus::Completed]);
+    let offered = app.offered.lock().unwrap()[1].clone();
+    assert!(offered.iter().any(|t| t == "write_file"), "{offered:?}");
+    let chat = chat_of(&o);
+    assert!(app.r.root.workspaces_dir().join(chat.to_string()).is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn charts_are_created_and_summarized_on_the_terminal() {
+    let app = App::new().await;
+    let model = app.model();
+    let o = app
+        .cli(&["run", "--model", &model, "call create_chart"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("[chart] Sales (open the chat in the app to see it)"),
+        "{err}"
+    );
+    assert!(err.contains("  - EU: 2 point(s), min 3, max 5"), "{err}");
+    assert!(
+        !err.contains("State the takeaway"),
+        "model-facing text stays out: {err}"
+    );
+
+    // `--json` carries the parts verbatim; the artifact is stored in the chat.
+    let o = app
+        .cli(&["run", "--json", "--model", &model, "call create_chart"])
+        .await;
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let part = events(&o)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            RunEventPayload::ToolResult { content, .. } => content
+                .as_array()
+                .and_then(|p| p.iter().find(|p| p["type"] == "artifact").cloned()),
+            _ => None,
+        })
+        .expect("artifact part");
+    let (chat, id) = (chat_of(&o), part["id"].as_str().unwrap().parse().unwrap());
+    let stored = app
+        .db
+        .call(move |c| agent_core::storage::artifacts::get(c, chat, id))
+        .await
+        .unwrap();
+    assert_eq!(stored.title, "Sales");
 }

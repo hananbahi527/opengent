@@ -1,0 +1,560 @@
+//! The built-in tools' `ToolHost` for one run, and their view in a permission scope. Two
+//! groups share it: the native file tools (`builtin:native`) and the artifact tools
+//! (`builtin:artifacts`), each with its own Settings section and scope entry.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::command::{self, RUN_COMMAND};
+use super::files::{self, ToolDef};
+use super::paths::{Root, Roots};
+use super::{NativeTools, ARTIFACTS_SERVER_ID, NATIVE_DISPLAY_NAME, NATIVE_SERVER_ID, TOOLS};
+use crate::agent::tools::{definitions_tokens, ToolEntry, ToolFuture, ToolHost, ToolOutput};
+use crate::artifacts::{self, tool as chart_tool, ArtifactPayload, ARTIFACTS_DISPLAY_NAME};
+use crate::domain::{ChatId, ToolPolicy};
+use crate::mcp::{McpManager, PermissionScope, ScopePolicies, ScopedServerView, ScopedToolView};
+use crate::providers::ToolSpec;
+use crate::settings::{Settings, SettingsStore};
+use crate::storage::{self, AttachmentMeta, AttachmentStore, Db};
+
+/// What the system prompt says about the built-in tools.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BuiltinBrief {
+    /// Set when the native file tools are offered (or all turned off) in this run.
+    pub native: Option<NativeBrief>,
+    /// Set when the artifact tools are offered (or all turned off) in this run.
+    pub artifacts: Option<ArtifactsBrief>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NativeBrief {
+    /// `(alias, writable)` of each granted folder.
+    pub folders: Vec<(String, bool)>,
+    pub tool_count: usize,
+    /// Native tools turned off in this scope.
+    pub disabled: Vec<String>,
+    /// `run_command` is offered; `Some(true)` when a sandbox confines it.
+    pub commands: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArtifactsBrief {
+    /// `create_chart` is offered.
+    pub chart: bool,
+    /// It accepts `data_file` (native tools are on for the run and `preview_data` is allowed).
+    pub data_file: bool,
+    /// Artifact tools turned off in this scope.
+    pub disabled: Vec<String>,
+}
+
+impl BuiltinBrief {
+    pub fn disabled(&self) -> impl Iterator<Item = &String> {
+        let native = self.native.iter().flat_map(|n| &n.disabled);
+        native.chain(self.artifacts.iter().flat_map(|a| &a.disabled))
+    }
+}
+
+/// A group of built-in tools: its scope id, label, tools and Settings section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Native,
+    Artifacts,
+}
+
+impl Group {
+    pub fn of(server_id: &str) -> Option<Self> {
+        match server_id {
+            NATIVE_SERVER_ID => Some(Self::Native),
+            ARTIFACTS_SERVER_ID => Some(Self::Artifacts),
+            _ => None,
+        }
+    }
+
+    pub fn server_id(self) -> &'static str {
+        match self {
+            Self::Native => NATIVE_SERVER_ID,
+            Self::Artifacts => ARTIFACTS_SERVER_ID,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Native => NATIVE_DISPLAY_NAME,
+            Self::Artifacts => ARTIFACTS_DISPLAY_NAME,
+        }
+    }
+
+    pub fn tools(self) -> &'static [ToolDef] {
+        match self {
+            Self::Native => &TOOLS,
+            Self::Artifacts => &chart_tool::TOOLS,
+        }
+    }
+
+    pub fn def(self, tool: &str) -> Option<&'static ToolDef> {
+        match self {
+            Self::Native => super::def(tool),
+            Self::Artifacts => chart_tool::def(tool),
+        }
+    }
+
+    /// On in Settings, and the global policy of `tool` there.
+    pub fn global(self, settings: &Settings, tool: &str) -> (bool, ToolPolicy) {
+        match self {
+            Self::Native => (
+                settings.native_tools.enabled,
+                settings.native_tools.policy(tool),
+            ),
+            Self::Artifacts => (settings.artifacts.enabled, settings.artifacts.policy(tool)),
+        }
+    }
+}
+
+struct Inner {
+    native: Arc<NativeTools>,
+    attachments: Arc<AttachmentStore>,
+    db: Db,
+    chat_id: ChatId,
+    /// The native tools were on when the run started (folders were validated).
+    native_ready: bool,
+    folders: Vec<Root>,
+    inputs: Vec<AttachmentMeta>,
+    result_cap: usize,
+    /// Set by the run's first call: the workspace exists and inputs were copied.
+    roots: Mutex<Option<Arc<Roots>>>,
+}
+
+impl Inner {
+    /// The run's roots. The caller holds this chat's workspace lifecycle read lock, so
+    /// deletion cannot remove the directory while a blocking filesystem operation uses it.
+    fn roots(&self, cancel: &CancellationToken) -> crate::Result<Arc<Roots>> {
+        let mut guard = self.roots.lock().expect("roots lock");
+        if let Some(r) = guard.as_ref() {
+            return Ok(r.clone());
+        }
+        let workspace = self.native.open_workspace(self.chat_id)?;
+        workspace.copy_inputs(&self.inputs, &self.attachments, cancel);
+        if cancel.is_cancelled() {
+            return Err(crate::Error::InvalidInput("cancelled".into()));
+        }
+        let roots = Arc::new(Roots {
+            workspace: Root {
+                alias: None,
+                path: workspace.path().to_path_buf(),
+                writable: true,
+            },
+            folders: self.folders.clone(),
+        });
+        *guard = Some(roots.clone());
+        Ok(roots)
+    }
+}
+
+/// Runs the built-in tools for one run. Policies resolve in the run's scope at every
+/// dispatch, with Settings read live (a group turned off = its tools blocked).
+#[derive(Clone)]
+pub(crate) struct BuiltinHost {
+    inner: Arc<Inner>,
+    settings: Arc<SettingsStore>,
+    mcp: Arc<McpManager>,
+    scope: PermissionScope,
+}
+
+/// What a built-in call returns before it becomes a `ToolOutput`.
+enum Ran {
+    Text(String),
+    Parts(Value),
+}
+
+impl BuiltinHost {
+    /// `native_ready` says whether the native tools were on at run start; `folders` are
+    /// the run's validated granted folders (empty otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        native: Arc<NativeTools>,
+        attachments: Arc<AttachmentStore>,
+        db: Db,
+        settings: Arc<SettingsStore>,
+        mcp: Arc<McpManager>,
+        chat_id: ChatId,
+        scope: PermissionScope,
+        native_ready: bool,
+        folders: Vec<Root>,
+        inputs: Vec<AttachmentMeta>,
+        result_cap: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                native,
+                attachments,
+                db,
+                chat_id,
+                native_ready,
+                folders,
+                inputs,
+                result_cap,
+                roots: Mutex::new(None),
+            }),
+            settings,
+            mcp,
+            scope,
+        }
+    }
+
+    /// Whether `tool` exists for this run at all, before any policy: `run_command` only
+    /// while commands are allowed (a sandbox enforces them, or the user opted in to running
+    /// them unsandboxed). An unavailable tool is hidden, not reported as disabled.
+    fn available(&self, group: Group, settings: &Settings, tool: &str) -> bool {
+        !(group == Group::Native
+            && tool == RUN_COMMAND
+            && !self.inner.native.commands_allowed(&settings.native_tools))
+    }
+
+    /// `run_command` is offered to this run right now (the chart error suggests it then).
+    fn commands_offered(&self) -> bool {
+        self.policy(NATIVE_SERVER_ID, RUN_COMMAND) != ToolPolicy::Block
+    }
+
+    /// A group's offered entries and the names it reports as disabled — `None` when the
+    /// group is off in Settings or the scope doesn't use it.
+    fn group_catalog(
+        &self,
+        group: Group,
+        settings: &Settings,
+        policies: &ScopePolicies,
+        parameters: impl Fn(&ToolDef) -> Value,
+    ) -> Option<(Vec<ToolEntry>, Vec<String>)> {
+        if group == Group::Native && !self.inner.native_ready {
+            return None;
+        }
+        if !group.global(settings, "").0 || !policies.allows_server(group.server_id()) {
+            return None;
+        }
+        let mut entries = Vec::new();
+        let mut disabled = Vec::new();
+        for t in group.tools() {
+            if !self.available(group, settings, t.name) {
+                continue;
+            }
+            let global = group.global(settings, t.name).1;
+            let Some(r) = policies.resolve(group.server_id(), t.name, global) else {
+                continue;
+            };
+            if r.policy == ToolPolicy::Block {
+                disabled.push(t.name.to_owned());
+                continue;
+            }
+            let spec = ToolSpec {
+                name: t.name.into(),
+                description: t.description.into(),
+                parameters: parameters(t),
+            };
+            let def_tokens = definitions_tokens([&spec]);
+            entries.push(ToolEntry {
+                spec,
+                server_id: group.server_id().into(),
+                server_name: group.name().into(),
+                tool: t.name.into(),
+                def_tokens,
+            });
+        }
+        (!entries.is_empty() || !disabled.is_empty()).then_some((entries, disabled))
+    }
+
+    /// Why `create_chart` can't read a `data_file` in this run, or `None` when it can: the
+    /// native tools are on for the run and `preview_data` (the read the file input stands in
+    /// for) runs without asking. Approval is per tool, so a chart call can't ask on
+    /// `preview_data`'s behalf: under `Ask` the file input is refused, not read unasked.
+    fn file_refusal(&self) -> Option<&'static str> {
+        if !self.inner.native_ready {
+            return Some(
+                "`data_file` needs native tools, which aren't on for this chat; pass the \
+                 values as inline `series`",
+            );
+        }
+        match self.policy(NATIVE_SERVER_ID, "preview_data") {
+            ToolPolicy::AlwaysAllow => None,
+            ToolPolicy::Ask => Some(
+                "`data_file` is off because `preview_data` asks before reading files; pass \
+                 the values as inline `series` (file charts work once the user always allows \
+                 preview_data)",
+            ),
+            ToolPolicy::Block => Some(
+                "`data_file` is off because `preview_data` is disabled; pass the values as \
+                 inline `series`",
+            ),
+        }
+    }
+
+    fn files_allowed(&self) -> bool {
+        self.file_refusal().is_none()
+    }
+
+    /// The run's built-in entries, the names it must report as disabled, and the prompt
+    /// brief — or `None` when no built-in group is on in Settings and in the scope.
+    pub fn catalog(&self) -> Option<(Vec<ToolEntry>, Vec<String>, BuiltinBrief)> {
+        let settings = self.settings.get();
+        let policies = self.mcp.scope_policies(&self.scope);
+        let mut entries = Vec::new();
+        let mut disabled = Vec::new();
+        let mut brief = BuiltinBrief::default();
+        if let Some((e, off)) =
+            self.group_catalog(Group::Native, &settings, &policies, |t| (t.parameters)())
+        {
+            brief.native = Some(NativeBrief {
+                folders: self
+                    .inner
+                    .folders
+                    .iter()
+                    .filter_map(|f| Some((f.alias.clone()?, f.writable)))
+                    .collect(),
+                tool_count: e.len(),
+                disabled: off.clone(),
+                commands: e
+                    .iter()
+                    .any(|e| e.tool == RUN_COMMAND)
+                    .then(|| self.inner.native.sandbox().enforced()),
+            });
+            entries.extend(e);
+            disabled.extend(off);
+        }
+        let data_file = self.files_allowed();
+        if let Some((e, off)) = self.group_catalog(Group::Artifacts, &settings, &policies, |_| {
+            chart_tool::parameters(data_file)
+        }) {
+            brief.artifacts = Some(ArtifactsBrief {
+                chart: e.iter().any(|e| e.tool == artifacts::CREATE_CHART),
+                data_file,
+                disabled: off.clone(),
+            });
+            entries.extend(e);
+            disabled.extend(off);
+        }
+        (brief.native.is_some() || brief.artifacts.is_some()).then_some((entries, disabled, brief))
+    }
+
+    /// Runs one call on a blocking thread. Native calls (and charts from a file) hold the
+    /// workspace's lifecycle read lock, so chat deletion can't remove it underneath them.
+    fn run_blocking(
+        &self,
+        group: Group,
+        tool: String,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> ToolFuture {
+        let inner = self.inner.clone();
+        let host = self.clone();
+        let server_id = group.server_id();
+        let needs_workspace = match group {
+            Group::Native => true,
+            Group::Artifacts => arguments.get("data_file").is_some_and(|v| !v.is_null()),
+        };
+        Box::pin(async move {
+            let native = inner.native.clone();
+            let chat_id = inner.chat_id;
+            // `run_command` drives its process from the blocking worker (which holds the
+            // workspace lock) on the run's runtime.
+            let runtime = tokio::runtime::Handle::current();
+            let workspace_lock = needs_workspace.then(|| native.workspace_lock(chat_id));
+            let ran = tokio::task::spawn_blocking(move || -> Result<Ran, String> {
+                // The blocking worker re-checks cancellation itself, since the async side
+                // may drop this call while it waits for the lock.
+                let _read = workspace_lock
+                    .as_ref()
+                    .map(|l| l.read().expect("workspace lock poisoned"));
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                let roots = if needs_workspace {
+                    if group == Group::Artifacts {
+                        if let Some(refusal) = host.file_refusal() {
+                            return Err(refusal.into());
+                        }
+                    }
+                    Some(
+                        inner
+                            .roots(&cancel)
+                            .map_err(|e| format!("the workspace couldn't be prepared ({e})"))?,
+                    )
+                } else {
+                    None
+                };
+                // Checked once, as late as possible: Settings and grants are read live.
+                if host.policy(server_id, &tool) == ToolPolicy::Block {
+                    return Err("this tool is disabled".into());
+                }
+                match group {
+                    Group::Native if tool == RUN_COMMAND => {
+                        let roots = roots.expect("native calls have roots");
+                        let allow = host.settings.get().native_tools.allow_unsandboxed_commands;
+                        run_command(&inner, &roots, &arguments, allow, &cancel, &runtime)
+                            .map(Ran::Text)
+                    }
+                    Group::Native => {
+                        let roots = roots.expect("native calls have roots");
+                        files::run(&roots, &tool, &arguments, inner.result_cap, &cancel)
+                            .map(Ran::Text)
+                    }
+                    Group::Artifacts => {
+                        let commands = host.commands_offered();
+                        create_chart(&inner, &arguments, roots.as_deref(), commands)
+                    }
+                }
+            })
+            .await;
+            if needs_workspace {
+                native.release_workspace_lock(chat_id);
+            }
+            match ran {
+                Ok(Ok(Ran::Text(text))) => ToolOutput::text(text, false),
+                Ok(Ok(Ran::Parts(content))) => ToolOutput {
+                    content,
+                    is_error: false,
+                },
+                Ok(Err(e)) => ToolOutput::text(e, true),
+                Err(_) => ToolOutput::text("the tool stopped unexpectedly", true),
+            }
+        })
+    }
+}
+
+/// Runs one `run_command` call through the sandbox launch path; `allow_unsandboxed` is the
+/// user's opt-in, read at dispatch.
+fn run_command(
+    inner: &Inner,
+    roots: &Roots,
+    arguments: &Value,
+    allow_unsandboxed: bool,
+    cancel: &CancellationToken,
+    runtime: &tokio::runtime::Handle,
+) -> Result<String, String> {
+    let req = command::parse(arguments)?;
+    let (launch, policy) = command::prepare(roots, &req, inner.native.data_root().to_path_buf())?;
+    let limits = command::limits(&req, inner.result_cap);
+    let ran = runtime.block_on(inner.native.sandbox().run(
+        launch,
+        &policy,
+        allow_unsandboxed,
+        limits,
+        cancel,
+    ))?;
+    command::format(&ran, req.timeout)
+}
+
+/// Validates and stores a chart; the result is the summary for the model plus the part
+/// the UI renders it from. `commands` says whether `run_command` is offered to the run.
+fn create_chart(
+    inner: &Inner,
+    arguments: &Value,
+    roots: Option<&Roots>,
+    commands: bool,
+) -> Result<Ran, String> {
+    let spec = chart_tool::build(arguments, roots, commands)?;
+    let summary = artifacts::chart::summary(&spec);
+    let payload = ArtifactPayload::Chart(spec);
+    let chat_id = inner.chat_id;
+    let stored = payload.clone();
+    let id = inner
+        .db
+        .call_blocking(move |c| storage::artifacts::insert(c, chat_id, &stored))
+        .map_err(|e| format!("the chart couldn't be saved ({e})"))?;
+    Ok(Ran::Parts(json!([
+        { "type": "text", "text": summary },
+        artifacts::artifact_part(id, &payload),
+    ])))
+}
+
+impl ToolHost for BuiltinHost {
+    fn policy(&self, server_id: &str, tool: &str) -> ToolPolicy {
+        let Some(group) = Group::of(server_id) else {
+            return ToolPolicy::Block;
+        };
+        let settings = self.settings.get();
+        let (enabled, global) = group.global(&settings, tool);
+        if !enabled || group.def(tool).is_none() || !self.available(group, &settings, tool) {
+            return ToolPolicy::Block;
+        }
+        if group == Group::Native && !self.inner.native_ready {
+            return ToolPolicy::Block;
+        }
+        self.mcp
+            .scope_policies(&self.scope)
+            .resolve(server_id, tool, global)
+            .map_or(ToolPolicy::Block, |r| r.policy)
+    }
+
+    fn set_policy(&self, server_id: &str, tool: &str, policy: ToolPolicy) {
+        self.mcp.grant(&self.scope, server_id, tool, policy);
+    }
+
+    fn call(
+        &self,
+        server_id: &str,
+        tool: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> ToolFuture {
+        match Group::of(server_id) {
+            Some(group) => self.run_blocking(group, tool.to_owned(), arguments, cancel),
+            None => Box::pin(async { ToolOutput::text("unknown built-in tool", true) }),
+        }
+    }
+}
+
+/// The built-in groups as seen from `scope` (Tools menu, agent editor), each in the shape
+/// of an MCP server's view. A group off in Settings, a tool disabled there, or
+/// `run_command` while commands aren't allowed, is a ceiling.
+pub fn scoped_views(
+    native: &NativeTools,
+    mcp: &McpManager,
+    scope: &PermissionScope,
+    settings: &SettingsStore,
+) -> Vec<ScopedServerView> {
+    let settings = settings.get();
+    let commands = native.commands_allowed(&settings.native_tools);
+    [Group::Native, Group::Artifacts]
+        .into_iter()
+        .map(|g| group_view(g, mcp, scope, &settings, commands))
+        .collect()
+}
+
+fn group_view(
+    group: Group,
+    mcp: &McpManager,
+    scope: &PermissionScope,
+    settings: &Settings,
+    commands: bool,
+) -> ScopedServerView {
+    let id = group.server_id();
+    let policies = mcp.scope_policies(scope);
+    ScopedServerView {
+        server_id: id.into(),
+        in_scope: policies.allows_server(id),
+        default_policy: match &policies {
+            ScopePolicies::Agent(servers) => servers
+                .iter()
+                .find(|s| s.server_id == id)
+                .and_then(|s| s.default_policy),
+            _ => None,
+        },
+        tools: group
+            .tools()
+            .iter()
+            .map(|t| {
+                let (enabled, global) = group.global(settings, t.name);
+                let enabled = enabled && (commands || t.name != RUN_COMMAND);
+                let r = policies.policy_for(id, t.name, global);
+                ScopedToolView {
+                    name: t.name.into(),
+                    in_scope: policies.allows_tool(id, t.name),
+                    policy: r.policy,
+                    overridden: r.overridden,
+                    ceiling: !enabled || r.ceiling,
+                    changed: false,
+                }
+            })
+            .collect(),
+    }
+}

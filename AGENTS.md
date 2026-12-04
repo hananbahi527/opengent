@@ -26,6 +26,30 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `crates/agent-core/src/agent/launcher.rs` – `launcher::launch` is the single run entry point for every host
   (interactive chats, `scheduler.rs` background runs, future CLI/SDK). Hosts pass already-created `RunServices`
   (owned by `AppState`) and a `RunSink`; startup policy (opening the DB, connecting MCP, runtime) stays in the host.
+- `crates/agent-core/src/native` – built-in file tools (`read_file`, `list_files`, `preview_data`, `write_file`,
+  `edit_file`) under the reserved permission server id `builtin:native`, with the global default and on/off in
+  `settings.native_tools`. Every path goes through `paths::Roots::resolve` (relative only; `@alias/…` = a granted
+  folder; canonical containment, so symlinks can't escape). Per-chat workspace `<data root>/workspaces/<chat id>/`
+  (attachments copied into `inputs/`), deleted with the chat and pruned at startup when alone. Granted folders come
+  only from the native picker (`commands/native.rs`), are stored on the plain chat (`chats.native_tools`) or the agent
+  (`Agent::native_tools`, never set by `save_agent`) and re-validated at run start. `native::preview` is the
+  first-party CSV/JSON table reader.
+- `crates/agent-core/src/sandbox` – the single launch path for `run_command` (`native/command.rs`): a
+  `SandboxBackend` (`probe` → `Enforced`/`Unavailable`, `confine` rewrites a `Launch` for a `SandboxPolicy`),
+  `Sandbox::run` (enforce, or run unsandboxed only with `settings.native_tools.allow_unsandboxed_commands`), and
+  `exec` (process group / job object via `process-wrap`, timeout, merged head+tail output, env allow-list).
+  Ships only `NullBackend`; platform backends plug in at `Sandbox::platform`. No `crate::` deps, so it builds
+  without the `mcp` feature. The unsandboxed switch changes only through `SettingsStore::set_unsandboxed_commands`
+  (the app's `set_unsandboxed_commands` after a native dialog), never `update`.
+- `crates/agent-core/src/artifacts` – `create_chart` (`builtin:artifacts`, `settings.artifacts`, on by default): the
+  model's input is validated to `ChartSpec` (`chart.v1`); file data is read via `native::preview::read_columns` and
+  snapshotted. Stored in the `artifacts` table (`storage::artifacts`, cascades with the chat); the tool result carries a
+  text summary plus an `{"type":"artifact",id,kind,version,title}` part that providers never see, `cap_result_with`
+  always keeps, and MCP results can't carry (stubbed in `toolset`). The UI fetches it with `get_artifact` and draws it
+  in `src/features/artifacts/` (first-party SVG; pure-TS scales in `chart/`).
+- `crates/agent-core/src/agent/toolset.rs` – merges built-ins (`native::BuiltinHost`) and MCP tools
+  (`McpManager::collect_tools`) into one `RunTools`; built-ins are pinned (always offered, even on demand) and a
+  `CompositeHost` routes `builtin:` ids. A run with built-ins and zero MCP servers still gets tools.
 - `src-tauri` – Tauri host: `AppState`, IPC commands, capabilities, CSP, the sinks and app events. `start_run` and
   `scheduler::fire` are thin callers of `launcher::launch`.
 - `crates/cli` – the `opengent` binary (package `opengent-cli`; bin name literal, a test checks it equals the slug).
@@ -33,6 +57,7 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
   `Db::open_root` (process lock — only a process that is alone migrates and runs `recover_interrupted`; others need
   the exact schema) and the CLI loads `ProviderStore`/`McpStore`/`SettingsStore` with `load_read_only` (no writes, no
   pins, no accepted instructions). "One run per chat" is enforced in the database by `chats::start_turn`.
+  Runs get native tools through the shared launcher under the stored settings and permissions (no CLI flags).
   Results go to stdout only through `term::out` (never `print!`: it panics on a closed pipe), everything else through
   `term::note`; untrusted text shown on a terminal passes `term::sanitize`. A run's exit code comes from the stored
   reply (`chats::message_status`), and `run::Interrupt` (Ctrl-C, SIGTERM, SIGHUP) must be listening before anything is
@@ -74,7 +99,8 @@ Contributor guidelines: see CONTRIBUTING.md. Security scope: SECURITY.md.
 - `node scripts/dev/mock-openai-server.mjs` – fake OpenAI server for manual UI testing (`/v1`, models `mock-fast`, `mock-slow`,
   `mock-vision`, `mock-reasoning`; API key `bad` triggers a 401). Serves Chat Completions (OpenAI-compatible type) and the
   Responses API (OpenAI type); the latter rejects requests with `store` ≠ false, item ids, strict-incompatible tools or
-  altered reasoning items. Send "use tool <name>" to exercise tool calling. Responses round trip:
+  altered reasoning items. Send "use tool <name>" to exercise tool calling; "use tool create_chart" sends a valid inline
+  chart and "use tool create_chart from <file> [x] [y]" charts a workspace file. Responses round trip:
   `OPENGENT_TEST_OPENAI_API_KEY=x OPENGENT_TEST_OPENAI_RESPONSES_BASE_URL=http://localhost:8787/v1
   OPENGENT_TEST_OPENAI_MODEL=mock-reasoning cargo test -p agent-core --test provider_store_live -- --ignored openai_lists`
   (drop the base URL/model for real OpenAI). xAI speaks the same protocol, so its live test

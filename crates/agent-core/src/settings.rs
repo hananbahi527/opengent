@@ -11,6 +11,7 @@
 //! fields: a partial update only accepts keys that appear in the serialized settings.
 //! Secrets never go here; use `SecretRef` + `SecretStore`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,6 +21,8 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::config::{write_private, DataRoot};
+use crate::domain::ToolPolicy;
+use crate::mcp::permissions::{clean_tool_name, MAX_SCOPE_TOOLS};
 use crate::{Error, Result};
 
 pub const FILE_NAME: &str = "settings.json";
@@ -32,6 +35,89 @@ const VERSION: u16 = 1;
 pub struct Settings {
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
+    pub native_tools: NativeToolsSettings,
+    pub artifacts: ArtifactSettings,
+}
+
+/// Settings → Native tools: the built-in file tools (`crate::native`). Read live at every
+/// tool dispatch, so turning them off also stops calls in running chats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct NativeToolsSettings {
+    /// Off until the user turns them on: tool calls send file contents to the provider.
+    pub enabled: bool,
+    /// Policy of each built-in tool without its own entry in `tool_policies` (Allow or Ask).
+    pub default_policy: ToolPolicy,
+    /// Per-tool policies, the defaults for every chat and agent. `Block` is a ceiling: no
+    /// chat or agent can turn that tool on. Names this build doesn't know are kept, unused.
+    #[ts(type = "Record<string, ToolPolicy>")]
+    pub tool_policies: BTreeMap<String, ToolPolicy>,
+    /// `run_command` may run commands without a sandbox while no sandbox backend is
+    /// available. Off by default; only the app turns it on, after a native confirmation
+    /// dialog (`SettingsStore::set_unsandboxed_commands`), never a plain settings update.
+    pub allow_unsandboxed_commands: bool,
+}
+
+impl Default for NativeToolsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_policy: ToolPolicy::AlwaysAllow,
+            tool_policies: BTreeMap::new(),
+            allow_unsandboxed_commands: false,
+        }
+    }
+}
+
+/// The built-in tool that runs shell commands. Without its own entry in `tool_policies` it
+/// asks before every call, whatever the group default.
+pub const RUN_COMMAND: &str = "run_command";
+
+impl NativeToolsSettings {
+    /// The global policy of one built-in tool, before any chat or agent applies its own.
+    pub fn policy(&self, tool: &str) -> ToolPolicy {
+        match self.tool_policies.get(tool) {
+            Some(p) => *p,
+            None if tool == RUN_COMMAND => ToolPolicy::Ask,
+            None => self.default_policy,
+        }
+    }
+}
+
+/// Settings → Artifacts: the built-in tools that show the user charts (`crate::artifacts`).
+/// Read live at every tool dispatch, like the native tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ArtifactSettings {
+    /// On by default: inline charts send the provider nothing the model didn't write.
+    pub enabled: bool,
+    /// Policy of each artifact tool without its own entry in `tool_policies`.
+    pub default_policy: ToolPolicy,
+    /// Per-tool policies, the defaults for every chat and agent; `Block` is a ceiling.
+    #[ts(type = "Record<string, ToolPolicy>")]
+    pub tool_policies: BTreeMap<String, ToolPolicy>,
+}
+
+impl Default for ArtifactSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_policy: ToolPolicy::AlwaysAllow,
+            tool_policies: BTreeMap::new(),
+        }
+    }
+}
+
+impl ArtifactSettings {
+    /// The global policy of one artifact tool, before any chat or agent applies its own.
+    pub fn policy(&self, tool: &str) -> ToolPolicy {
+        self.tool_policies
+            .get(tool)
+            .copied()
+            .unwrap_or(self.default_policy)
+    }
 }
 
 /// Settings → General. Its About group is read-only (`get_app_info`).
@@ -81,7 +167,43 @@ trait Validate {
 impl Validate for Settings {
     fn validate(&self) -> Result<()> {
         self.general.validate()?;
-        self.appearance.validate()
+        self.appearance.validate()?;
+        self.native_tools.validate()?;
+        self.artifacts.validate()
+    }
+}
+
+/// A built-in tool group's default (Allow or Ask, never Block) and per-tool policies.
+fn validate_tool_policies(
+    group: &str,
+    default_policy: ToolPolicy,
+    tool_policies: &BTreeMap<String, ToolPolicy>,
+) -> Result<()> {
+    if default_policy == ToolPolicy::Block {
+        return Err(Error::InvalidInput(format!(
+            "the {group} default must be Allow or Ask"
+        )));
+    }
+    if tool_policies.len() > MAX_SCOPE_TOOLS {
+        return Err(Error::InvalidInput(format!("too many {group} policies")));
+    }
+    for name in tool_policies.keys() {
+        if clean_tool_name(name)? != *name {
+            return Err(Error::InvalidInput(format!("invalid tool name `{name}`")));
+        }
+    }
+    Ok(())
+}
+
+impl Validate for NativeToolsSettings {
+    fn validate(&self) -> Result<()> {
+        validate_tool_policies("native tools", self.default_policy, &self.tool_policies)
+    }
+}
+
+impl Validate for ArtifactSettings {
+    fn validate(&self) -> Result<()> {
+        validate_tool_policies("artifact tools", self.default_policy, &self.tool_policies)
     }
 }
 
@@ -146,15 +268,42 @@ impl SettingsStore {
 
     /// Applies a partial update — `{ section: { field: value } }`, each value replacing the
     /// stored one — validates and persists it, and returns the new settings. Unknown keys
-    /// and invalid values are rejected; on any error nothing changes.
+    /// and invalid values are rejected; on any error nothing changes. Settings that need a
+    /// confirmation outside the webview (`allow_unsandboxed_commands`) can't be changed here.
     pub fn update(&self, patch: &Value) -> Result<Settings> {
+        self.apply(|current| {
+            let next: Settings = apply_patch(current, patch)?;
+            if next.native_tools.allow_unsandboxed_commands
+                != current.native_tools.allow_unsandboxed_commands
+            {
+                return Err(Error::InvalidInput(
+                    "running commands without a sandbox is changed with its own confirmation"
+                        .into(),
+                ));
+            }
+            Ok(next)
+        })
+    }
+
+    /// Turns unsandboxed commands on or off. The host calls this only after the user
+    /// confirmed turning it on in a native dialog.
+    pub fn set_unsandboxed_commands(&self, allow: bool) -> Result<Settings> {
+        self.apply(|current| {
+            let mut next = current.clone();
+            next.native_tools.allow_unsandboxed_commands = allow;
+            Ok(next)
+        })
+    }
+
+    fn apply(&self, edit: impl FnOnce(&Settings) -> Result<Settings>) -> Result<Settings> {
         if self.read_only {
             return Err(Error::InvalidInput(
                 "settings can only be changed in the app".into(),
             ));
         }
         let mut state = self.state.lock().unwrap();
-        let next: Settings = apply_patch(&state.settings, patch)?;
+        let next = edit(&state.settings)?;
+        next.validate()?;
         if next == state.settings {
             return Ok(next);
         }
@@ -369,6 +518,14 @@ mod tests {
         // Unknown fields survive; sections this build knows are written with their values.
         let mut expected = newer.clone();
         expected["appearance"] = json!({ "theme": "system" });
+        expected["native_tools"] = json!({
+            "enabled": false,
+            "default_policy": "always_allow",
+            "tool_policies": {},
+            "allow_unsandboxed_commands": false
+        });
+        expected["artifacts"] =
+            json!({ "enabled": true, "default_policy": "always_allow", "tool_policies": {} });
         assert_eq!(on_disk, expected);
         assert_eq!(SettingsStore::load(&root).unwrap().get(), store.get());
         assert!(store.update(&json!({ "general": { "nope": 1 } })).is_err());
@@ -396,6 +553,61 @@ mod tests {
             .update(&json!({ "general": { "share_environment": "no" } }))
             .is_err());
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn unsandboxed_commands_need_their_own_setter() {
+        let (root, tmp) = root();
+        let store = SettingsStore::load(&root).unwrap();
+        let on = json!({ "native_tools": { "allow_unsandboxed_commands": true } });
+        assert!(matches!(store.update(&on), Err(Error::InvalidInput(_))));
+        assert!(!store.get().native_tools.allow_unsandboxed_commands);
+        // Sending the current value back (a whole section) is fine.
+        let section = serde_json::to_value(&store.get().native_tools).unwrap();
+        store.update(&json!({ "native_tools": section })).unwrap();
+        assert!(
+            store
+                .set_unsandboxed_commands(true)
+                .unwrap()
+                .native_tools
+                .allow_unsandboxed_commands
+        );
+        assert!(
+            SettingsStore::load(&root)
+                .unwrap()
+                .get()
+                .native_tools
+                .allow_unsandboxed_commands,
+            "persisted"
+        );
+        let off = json!({ "native_tools": { "allow_unsandboxed_commands": false } });
+        assert!(
+            store.update(&off).is_err(),
+            "turning it off goes through the setter too"
+        );
+        assert!(
+            !store
+                .set_unsandboxed_commands(false)
+                .unwrap()
+                .native_tools
+                .allow_unsandboxed_commands
+        );
+        let ro = SettingsStore::load_read_only(&root).unwrap();
+        assert!(
+            ro.set_unsandboxed_commands(true).is_err(),
+            "the CLI can't flip it"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn run_command_asks_unless_set_explicitly() {
+        let mut s = NativeToolsSettings::default();
+        assert_eq!(s.policy("read_file"), ToolPolicy::AlwaysAllow);
+        assert_eq!(s.policy(RUN_COMMAND), ToolPolicy::Ask);
+        s.tool_policies
+            .insert(RUN_COMMAND.into(), ToolPolicy::AlwaysAllow);
+        assert_eq!(s.policy(RUN_COMMAND), ToolPolicy::AlwaysAllow);
     }
 
     #[cfg(unix)]
@@ -503,6 +715,78 @@ mod tests {
                 "accepted {bad}"
             );
         }
+    }
+
+    #[test]
+    fn native_tools_default_off_and_reject_a_block_default() {
+        let base = Settings::default();
+        assert!(!base.native_tools.enabled);
+        assert_eq!(base.native_tools.default_policy, ToolPolicy::AlwaysAllow);
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(old.native_tools, NativeToolsSettings::default());
+        let next = apply_patch(
+            &base,
+            &json!({ "native_tools": { "enabled": true, "default_policy": "ask" } }),
+        )
+        .unwrap();
+        assert!(next.native_tools.enabled);
+        assert_eq!(next.native_tools.default_policy, ToolPolicy::Ask);
+        assert!(matches!(
+            apply_patch(
+                &base,
+                &json!({ "native_tools": { "default_policy": "block" } })
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn native_tool_policies_override_the_default_and_may_disable() {
+        let base = Settings::default();
+        let next = apply_patch(
+            &base,
+            &json!({ "native_tools": { "default_policy": "ask", "tool_policies": {
+                "read_file": "always_allow", "write_file": "block", "future_tool": "ask"
+            } } }),
+        )
+        .unwrap()
+        .native_tools;
+        assert_eq!(next.policy("read_file"), ToolPolicy::AlwaysAllow);
+        assert_eq!(next.policy("write_file"), ToolPolicy::Block);
+        assert_eq!(next.policy("edit_file"), ToolPolicy::Ask, "falls back");
+        assert!(next.tool_policies.contains_key("future_tool"), "kept");
+        for bad in [
+            json!({ " read_file": "ask" }),
+            json!({ "": "ask" }),
+            json!({ "read_file": "sometimes" }),
+            json!(["read_file"]),
+        ] {
+            assert!(
+                apply_patch(&base, &json!({ "native_tools": { "tool_policies": bad } })).is_err(),
+                "accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn artifacts_default_on_and_take_tool_policies() {
+        let base = Settings::default();
+        assert!(base.artifacts.enabled);
+        let (old, _) = decode::<Settings>(br#"{"version":1,"general":{}}"#).unwrap();
+        assert_eq!(old.artifacts, ArtifactSettings::default());
+        let next = apply_patch(
+            &base,
+            &json!({ "artifacts": { "enabled": false, "tool_policies": { "create_chart": "ask" } } }),
+        )
+        .unwrap()
+        .artifacts;
+        assert!(!next.enabled);
+        assert_eq!(next.policy("create_chart"), ToolPolicy::Ask);
+        assert!(apply_patch(
+            &base,
+            &json!({ "artifacts": { "default_policy": "block" } })
+        )
+        .is_err());
     }
 
     #[test]

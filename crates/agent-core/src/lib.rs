@@ -7,14 +7,17 @@
 
 pub mod agent;
 pub mod agents;
+pub mod artifacts;
 pub mod config;
 pub mod domain;
 pub mod error;
 pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod native;
 pub mod pdf;
 pub mod providers;
+pub mod sandbox;
 pub mod secrets;
 pub mod settings;
 pub mod storage;

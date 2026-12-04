@@ -1,11 +1,17 @@
 <script lang="ts">
   import { mcpStore } from "$features/mcp/mcp-store.svelte";
   import ToolAccessBadge from "$features/mcp/ToolAccessBadge.svelte";
+  import { isBuiltinCall, unsandboxedCall, writtenPath } from "$features/native/native";
+  import UnsandboxedBadge from "$features/native/UnsandboxedBadge.svelte";
+  import { nativeStore } from "$features/native/native-store.svelte";
+  import { artifactStore } from "$features/artifacts/artifact-store.svelte";
   import { chatStore } from "./chat-store.svelte";
-  import type { ToolCallStatus } from "$lib/ipc/commands";
+  import { commands, type NativeFileLocation, type ToolCallStatus } from "$lib/ipc/commands";
+  import { copyText } from "$lib/clipboard";
+  import { isMac } from "$lib/platform";
   import type { ToolSegment } from "$lib/state/run-reducer";
 
-  let { segment, runId }: { segment: ToolSegment; runId: string | null } = $props();
+  let { segment, runId, chatId }: { segment: ToolSegment; runId: string | null; chatId: string } = $props();
 
   const labels: Record<ToolCallStatus, string> = {
     pending_approval: "Waiting for approval",
@@ -18,6 +24,8 @@
   };
 
   const awaiting = $derived(segment.status === "pending_approval" && runId !== null);
+  // No sandbox on this computer: a command runs (or ran) with the user's full permissions.
+  const unsandboxed = $derived(unsandboxedCall(segment.call, nativeStore.status));
   const isSearch = $derived(segment.call.name === "find_tools");
   const title = $derived(
     isSearch ? "find_tools — search available tools" : `${segment.call.server ?? segment.call.name} · ${segment.call.tool}`,
@@ -25,12 +33,18 @@
 
   // Server-declared hints for the approval prompt: looked up live so they reflect the
   // current tool definition. Untrusted metadata — informational only.
+  // Built-in tools carry their own (compiled-in) access.
+  const builtinArtifacts = $derived(isBuiltinCall(segment.call, artifactStore.status));
   const info = $derived(
-    segment.call.server
-      ? mcpStore.servers
-          .find((s) => s.name === segment.call.server)
-          ?.tools.find((t) => t.name === segment.call.tool)
-      : undefined,
+    isBuiltinCall(segment.call, nativeStore.status)
+      ? nativeStore.status?.tools.find((t) => t.name === segment.call.tool)
+      : builtinArtifacts
+        ? artifactStore.status?.tools.find((t) => t.name === segment.call.tool)
+        : segment.call.server
+        ? mcpStore.servers
+            .find((s) => s.name === segment.call.server)
+            ?.tools.find((t) => t.name === segment.call.tool)
+        : undefined,
   );
 
   function pretty(v: unknown): string {
@@ -50,6 +64,7 @@
       .map((p) => {
         if (p?.type === "text") return p.text ?? "";
         if (p?.type === "loaded_tools") return `Loaded: ${(p.names ?? []).join(", ")}`;
+        if (p?.type === "artifact") return `[${p.kind ?? "artifact"} “${p.title ?? ""}” shown below]`;
         if (p?.type === "image" || p?.type === "audio") return `[${p.type} omitted]`;
         if (p?.type === "resource") return p.resource?.text ?? `[resource ${p.resource?.uri ?? ""}]`;
         return "";
@@ -73,8 +88,59 @@
   const grantHint = $derived(
     agent
       ? `Saved to ${agent.name}'s tool permissions (change it in the agent editor or the ⚒ Tools menu).`
-      : "Saved for this chat only. Defaults for every chat are set in Connections.",
+      : isBuiltinCall(segment.call, nativeStore.status)
+        ? "Saved for this chat only. The default for every chat is set in Settings → Native tools."
+        : builtinArtifacts
+          ? "Saved for this chat only. The default for every chat is set in Settings → Artifacts."
+          : "Saved for this chat only. Defaults for every chat are set in Connections.",
   );
+
+  // Where a completed write_file / edit_file call's file is now. Rust resolves the relative
+  // path with the tools' own rules; nothing here reaches the model.
+  const written = $derived(
+    writtenPath(segment.call, nativeStore.status, segment.status === "completed" && !segment.isError),
+  );
+  let location = $state<NativeFileLocation | null | undefined>(undefined);
+  let copied = $state<"path" | "cd" | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const path = written;
+    location = undefined;
+    if (!path) return;
+    let live = true;
+    commands
+      .nativeFileLocation(chatId, path)
+      .then((l) => live && (location = l))
+      .catch(() => live && (location = null));
+    return () => {
+      live = false;
+    };
+  });
+  $effect(() => () => clearTimeout(copiedTimer));
+
+  async function copy(kind: "path" | "cd", text: string) {
+    if (!(await copyText(text))) return;
+    copied = kind;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copied = null), 1500);
+  }
+
+  // A failed reveal may mean the file is gone, or only that the file manager couldn't open:
+  // look the file up again rather than assume.
+  let revealFailed = $state(false);
+  async function reveal() {
+    const path = written;
+    if (!path) return;
+    revealFailed = false;
+    try {
+      await commands.revealNativeFile(chatId, path);
+    } catch {
+      const now = await commands.nativeFileLocation(chatId, path).catch(() => null);
+      if (written !== path) return;
+      location = now;
+      revealFailed = now !== null;
+    }
+  }
 
   function decide(decision: "allow_once" | "always_allow" | "deny") {
     if (runId) void mcpStore.approve(runId, segment.call.id, decision);
@@ -86,6 +152,7 @@
     <span class="chev" aria-hidden="true">›</span>
     <span class="wrench" aria-hidden="true">⚒</span>
     <span class="title" title={segment.call.name}>{title}</span>
+    {#if unsandboxed}<UnsandboxedBadge title="This command runs with your account's full permissions: folder limits and network rules don't apply to it." />{/if}
     {#if info}<ToolAccessBadge access={info.access} />{/if}
     <span class="status" data-status={segment.status}>{labels[segment.status]}</span>
   </button>
@@ -96,6 +163,29 @@
       <button class="btn-primary btn-sm" onclick={() => decide("allow_once")}>Allow</button>
       <button class="btn-outline btn-sm" onclick={() => decide("always_allow")} title={grantHint}>{grantLabel}</button>
       <button class="btn-ghost btn-sm" onclick={() => decide("deny")}>Deny</button>
+    </div>
+  {/if}
+
+  {#if written && location !== undefined}
+    <div class="location">
+      {#if location}
+        <span class="where selectable" title={location.path}>{location.display}</span>
+        <div class="actions">
+          <button class="btn-ghost btn-sm" onclick={reveal}>{isMac ? "Reveal in Finder" : "Show in Explorer"}</button>
+          <button class="btn-ghost btn-sm" onclick={() => location && copy("path", location.path)}>
+            {copied === "path" ? "Copied" : "Copy path"}
+          </button>
+          {#if location.cd_command}
+            {@const cd = location.cd_command}
+            <button class="btn-ghost btn-sm" onclick={() => copy("cd", cd)} title={cd}>
+              {copied === "cd" ? "Copied" : "Copy cd command"}
+            </button>
+          {/if}
+        </div>
+        {#if revealFailed}<span class="gone" role="status">Couldn't open the file manager</span>{/if}
+      {:else}
+        <span class="gone">No longer available</span>
+      {/if}
     </div>
   {/if}
 
@@ -182,6 +272,28 @@
     font-size: 12.5px;
     color: var(--fg-muted);
     margin-right: auto;
+  }
+  .location {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px var(--space-2);
+    padding: 4px 10px 6px 30px;
+    font-size: 12px;
+  }
+  .where {
+    font-family: var(--font-mono);
+    color: var(--fg-muted);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+  .gone {
+    color: var(--fg-faint);
+  }
+  .actions {
+    display: flex;
+    gap: 2px;
+    flex-wrap: wrap;
   }
   .detail {
     border-top: 1px solid var(--border);

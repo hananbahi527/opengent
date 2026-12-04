@@ -5,6 +5,7 @@
   import ToolPolicySelect from "./ToolPolicySelect.svelte";
   import Switch from "$lib/components/Switch.svelte";
   import ServerIconView from "./ServerIconView.svelte";
+  import NativeToolsGroup from "$features/native/NativeToolsGroup.svelte";
   import { ownAccess, snapshotAccess, toolOn, toolPolicy, withTool } from "./permissions";
   import { agentStore } from "$features/agents/agent-store.svelte";
   import {
@@ -23,9 +24,18 @@
   let {
     scope,
     agent = null,
+    chatId,
     onopenconnections,
     onclose,
-  }: { scope: PermissionScope; agent?: Agent | null; onopenconnections: () => void; onclose: () => void } = $props();
+  }: {
+    scope: PermissionScope;
+    agent?: Agent | null;
+    /** The chat the menu belongs to (its workspace), also for agent chats. */
+    chatId: string;
+    onopenconnections: () => void;
+    onclose: () => void;
+  } = $props();
+  const activeCount = $derived(mcpStore.activeToolCountFor(scope));
 
   let menuEl = $state<HTMLElement>();
   let openServer = $state<string | null>(null);
@@ -148,7 +158,7 @@
 <div class="menu" bind:this={menuEl} style:transform="translateX({shiftX}px)" style:max-height="{maxH}px" role="menu" aria-label="Tools and connections">
   <header class="head">
     <span class="h">{isAgent && agent ? `Tools · ${agent.name}` : "Tools · this chat"}</span>
-    {#if mcpStore.servers.length}<span class="n">{mcpStore.activeToolCountFor(scope)} active</span>{/if}
+    {#if mcpStore.servers.length || activeCount}<span class="n">{activeCount} active</span>{/if}
   </header>
   <p class="scope-hint">
     {isAgent ? "Changes are saved to the agent and apply to all its chats and schedules." : "Changes apply to this chat only. Defaults for new chats are set in Connections."}
@@ -156,6 +166,8 @@
   {#if error}<p class="err top">{error}</p>{/if}
 
   <div class="list">
+    <NativeToolsGroup {scope} {agent} {chatId} {onclose} />
+    <NativeToolsGroup group="artifacts" {scope} {agent} {chatId} {onclose} />
     {#each mcpStore.servers as s (s.id)}
       {@const on = inScope(s)}
       {@const access = accessFor(s)}
@@ -163,6 +175,7 @@
       <div class="server">
         <div class="srow">
           <button
+            type="button"
             class="expand"
             class:open={openServer === s.id}
             onclick={() => (openServer = openServer === s.id ? null : s.id)}
@@ -182,7 +195,7 @@
               onchange={(v) => toggleServer(s, v)}
             />
           {:else}
-            <button class="enable" onclick={openConnections} title="Connections are enabled in Connections">Enable…</button>
+            <button type="button" class="enable" onclick={openConnections} title="Connections are enabled in Connections">Enable…</button>
           {/if}
         </div>
         {#if s.enabled && on && s.status.kind === "failed"}
@@ -219,14 +232,14 @@
                   {/if}
                 {:else if st}
                   {#if st.overridden}
-                    <button class="ovr" title="Set for this chat — click to use the connection default" onclick={() => setChatTool(s, t.name, null)}>●</button>
+                    <button type="button" class="ovr" title="Set for this chat — click to use the connection default" onclick={() => setChatTool(s, t.name, null)}>●</button>
                   {/if}
                   <ToolPolicySelect value={st.policy} label="Permission for {t.name}" onchange={(p) => setChatTool(s, t.name, p)} />
                 {/if}
               </div>
             {/each}
             {#if hasOverrides(s)}
-              <button class="reset" onclick={() => reset(s)}>{isAgent ? "Reset to connection defaults" : "Reset to defaults"}</button>
+              <button type="button" class="reset" onclick={() => reset(s)}>{isAgent ? "Reset to connection defaults" : "Reset to defaults"}</button>
             {/if}
           </div>
         {/if}
@@ -243,7 +256,7 @@
         {#each loadings as l (l.value)}<option value={l.value}>{l.label}</option>{/each}
       </select>
     </label>
-    <button class="manage" onclick={openConnections}>Manage connections…</button>
+    <button type="button" class="manage" onclick={openConnections}>Manage connections…</button>
   </footer>
 </div>
 

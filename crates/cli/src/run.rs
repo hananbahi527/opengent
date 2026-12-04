@@ -24,8 +24,9 @@ use agent_core::mcp::{
     ChatToolOverrides, McpManager, McpServerConfig, McpServerStatus, McpStore, PermissionScope,
     ScopePolicies,
 };
+use agent_core::native::{NativeTools, NATIVE_SERVER_ID};
 use agent_core::providers::registry::{ProviderConfig, ProviderStore};
-use agent_core::settings::SettingsStore;
+use agent_core::settings::{SettingsStore, RUN_COMMAND};
 use agent_core::storage::agents as agents_repo;
 use agent_core::storage::chats as chats_repo;
 use agent_core::storage::{AttachmentStore, ChatSummary, Db, MessageStatus, ProcessLock};
@@ -158,6 +159,7 @@ fn open(root: &DataRoot, handle: tokio::runtime::Handle) -> Result<Session> {
             mcp,
             coordinator: RunCoordinator::new(1, handle),
             settings: Arc::new(settings),
+            native: Arc::new(NativeTools::new(root)),
         },
         _lock: lock,
     })
@@ -343,9 +345,12 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
     };
     let discard = |db: &Db| {
         if created {
+            let native = s.native.clone();
             db.spawn_job(move |c| {
                 if chats_repo::get_summary(c, chat_id)?.message_count == 0 {
                     chats_repo::delete_chat(c, chat_id)?;
+                    // Nothing ran, so there is at most an empty folder.
+                    native.remove_workspace(chat_id);
                 }
                 Ok(())
             });
@@ -357,7 +362,8 @@ async fn execute_in(opts: &RunOptions, s: &RunServices, interactive: bool) -> Re
         let known: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let stored =
             s.db.call(move |c| {
-                let o = o.validated(|id| known.iter().any(|k| k == id))?;
+                let o =
+                    o.validated(|id| id == NATIVE_SERVER_ID || known.iter().any(|k| k == id))?;
                 chats_repo::set_tool_overrides(c, chat_id, &o)
             })
             .await;
@@ -871,6 +877,15 @@ impl Writer {
                     status.as_str().unwrap_or_default().replace('_', " ")
                 ));
             }
+            RunEventPayload::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } if text_mode => {
+                if let Some(text) = chart_note(&content) {
+                    note(&text);
+                }
+            }
             RunEventPayload::Completed { .. } | RunEventPayload::Cancelled
                 if text_mode && self.wrote_text && !self.ends_with_newline && self.stdout_tty =>
             {
@@ -931,13 +946,19 @@ impl Writer {
                  reviewed in the app — review it under Connections to let it run without a prompt"
             ));
         }
-        let decision = if self.interactive {
+        // A shell command is shown whole: a hidden tail could be anything.
+        let whole = tool == RUN_COMMAND;
+        let prompt = term::approval_prompt(server.as_deref(), &tool, &arguments, whole);
+        let decision = if let (true, Err(len)) = (self.interactive, &prompt) {
+            note(&format!(
+                "denied {label}: its arguments are {len} characters, too long to review in \
+                 full here (at most {})",
+                term::MAX_ARGS_WHOLE
+            ));
+            ApprovalDecision::Deny
+        } else if let (true, Ok(prompt)) = (self.interactive, &prompt) {
             let mut err = std::io::stderr().lock();
-            let _ = write!(
-                err,
-                "{}",
-                term::approval_prompt(server.as_deref(), &tool, &arguments)
-            );
+            let _ = write!(err, "{prompt}");
             let _ = err.flush();
             drop(err);
             let mut answer = String::new();
@@ -958,6 +979,28 @@ impl Writer {
             note("the approval was no longer pending");
         }
     }
+}
+
+/// `[chart] <title>` plus each series' range for a result that created a chart (it is drawn
+/// only in the app); `None` for any other result.
+fn chart_note(content: &serde_json::Value) -> Option<String> {
+    let parts = content.as_array()?;
+    let chart = parts
+        .iter()
+        .find(|p| p["type"] == agent_core::artifacts::ARTIFACT_PART && p["kind"] == "chart")?;
+    let title = term::sanitize(chart["title"].as_str().unwrap_or_default(), false);
+    let mut out = format!("[chart] {title} (open the chat in the app to see it)");
+    let summary = parts
+        .iter()
+        .filter(|p| p["type"] == "text")
+        .filter_map(|p| p["text"].as_str())
+        .flat_map(str::lines)
+        .filter(|l| l.starts_with("- "));
+    for line in summary {
+        out.push_str("\n  ");
+        out.push_str(&term::sanitize(line, false));
+    }
+    Some(out)
 }
 
 #[cfg(test)]

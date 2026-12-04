@@ -52,8 +52,32 @@ import type { ModelRef } from "$lib/generated/bindings/ModelRef";
 import type { Recurrence } from "$lib/generated/bindings/Recurrence";
 import type { ScheduleInput } from "$lib/generated/bindings/ScheduleInput";
 import type { ScheduleOutcome } from "$lib/generated/bindings/ScheduleOutcome";
+import type { NativeFileLocation } from "$lib/generated/bindings/NativeFileLocation";
+import type { NativeFolder } from "$lib/generated/bindings/NativeFolder";
+import type { NativeToolsStatus } from "$lib/generated/bindings/NativeToolsStatus";
+import type { NativeToolsSettings } from "$lib/generated/bindings/NativeToolsSettings";
+import type { SandboxStatus } from "$lib/generated/bindings/SandboxStatus";
+import type { Artifact } from "$lib/generated/bindings/Artifact";
+import type { ArtifactToolsStatus } from "$lib/generated/bindings/ArtifactToolsStatus";
+import type { ChartSpec } from "$lib/generated/bindings/ChartSpec";
+import type { ChartSeries } from "$lib/generated/bindings/ChartSeries";
+import type { ChartPoint } from "$lib/generated/bindings/ChartPoint";
+import type { ChartType } from "$lib/generated/bindings/ChartType";
+import type { ChartX } from "$lib/generated/bindings/ChartX";
 
 export type {
+  NativeFileLocation,
+  NativeFolder,
+  NativeToolsSettings,
+  NativeToolsStatus,
+  SandboxStatus,
+  Artifact,
+  ArtifactToolsStatus,
+  ChartSpec,
+  ChartSeries,
+  ChartPoint,
+  ChartType,
+  ChartX,
   Agent,
   AgentInput,
   AgentSchedule,
@@ -207,6 +231,28 @@ export const commands = {
   setToolSettings: (settings: ToolSettings) => invoke<void>("set_tool_settings", { settings }),
   resolveToolApproval: (runId: RunId, callId: string, decision: ApprovalDecision) =>
     invoke<boolean>("resolve_tool_approval", { runId, callId, decision }),
+
+  // Built-in native tools. Folders are picked natively and named by alias, never by path.
+  getNativeToolsStatus: () => invoke<NativeToolsStatus>("get_native_tools_status"),
+  /** Turning it on shows a native confirmation dialog (Rust); declining returns the settings unchanged. */
+  setUnsandboxedCommands: (allow: boolean) => invoke<Settings>("set_unsandboxed_commands", { allow }),
+  listNativeFolders: (scope: PermissionScope) => invoke<NativeFolder[]>("list_native_folders", { scope }),
+  /** Opens the folder picker; resolves to the scope's folders (unchanged if cancelled). */
+  addNativeFolder: (scope: PermissionScope) => invoke<NativeFolder[]>("add_native_folder", { scope }),
+  setNativeFolderWritable: (scope: PermissionScope, name: string, writable: boolean) =>
+    invoke<NativeFolder[]>("set_native_folder_writable", { scope, name, writable }),
+  removeNativeFolder: (scope: PermissionScope, name: string) =>
+    invoke<NativeFolder[]>("remove_native_folder", { scope, name }),
+  openWorkspaceFolder: (chatId: ChatId) => invoke<void>("open_workspace_folder", { chatId }),
+  /** Where a native tool call's relative `path` is now (resolved in Rust); `null` if gone. */
+  nativeFileLocation: (chatId: ChatId, path: string) =>
+    invoke<NativeFileLocation | null>("native_file_location", { chatId, path }),
+  /** Reveals that file in the OS file manager; Rust re-resolves the path. */
+  revealNativeFile: (chatId: ChatId, path: string) => invoke<void>("reveal_native_file", { chatId, path }),
+
+  // Artifacts (charts) created by built-in tools, rendered from storage.
+  getArtifactToolsStatus: () => invoke<ArtifactToolsStatus>("get_artifact_tools_status"),
+  getArtifact: (chatId: ChatId, id: string) => invoke<Artifact>("get_artifact", { chatId, id }),
 
   // User-configured agents and schedules.
   listAgents: () => invoke<Agent[]>("list_agents"),

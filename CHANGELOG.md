@@ -14,8 +14,49 @@ under *Unreleased*.
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-03
+
 ### Added
 
+- **Tools**: Built-in native tools that work without any MCP server: `read_file`,
+  `list_files`, `preview_data` (CSV, TSV, JSON, JSON Lines), `write_file` and `edit_file`.
+  Each chat gets a private workspace with copies of its attachments in `inputs/`, and you can
+  grant folders from the ⚒ Tools menu or, for agents, the agent editor; a folder is read-only
+  until you allow changes, which you confirm in a system dialog. Paths are relative and can't
+  leave the workspace or a granted folder; a replaced file keeps its permission bits (and its
+  ACL on macOS, its read-only attribute on Windows). Turn them on in the new *Settings →
+  Native tools* section, which also sets the default permission and each tool's permission
+  for every chat and agent (a tool disabled there stays off everywhere); agents use them only
+  when you add them — see the [feature guide](docs/features.md#native-tools--workspace).
+- **Tools**: Models can run shell commands with the new `run_command` native tool — bash on
+  macOS, PowerShell on Windows — in the chat's workspace, with a 30-second default timeout
+  (up to 10 minutes) and the exit code and output returned. There is no sandbox yet, so it
+  is off until you turn on *Run commands without a sandbox* in *Settings → Native tools* and
+  confirm in a system dialog; a **Not sandboxed** badge then shows on every command card and
+  in the ⚒ Tools menu. Commands ask for approval by default, get only a minimal environment
+  (no API keys or other app variables), and are stopped together with every process they
+  started when they finish, time out or are cancelled. The command line honours the stored
+  switch but can't turn it on — see the [feature guide](docs/features.md#commands).
+- **Tools**: A finished `write_file` or `edit_file` card shows where the file is on disk, with
+  **Reveal in Finder** / **Show in Explorer**, **Copy path** and **Copy cd command**, so you
+  can run what the model saved. The path is shown only to you, never sent to the model.
+- **Tools**: Models can show charts in a reply. The built-in `create_chart` tool draws a
+  line, bar, area, scatter or pie chart below its tool call, from values the model passes
+  or, with native tools on, from a CSV, TSV, JSON or JSON Lines file in the workspace. The
+  file's rows are copied when the chart is made, so later edits don't change it. Point at a
+  chart (or use the arrow keys) to see its values, or open **View data** for a table. An
+  empty cell in the file is a break in a line or area, not a line drawn across it, and very
+  small values are shown in full rather than rounded to 0. The
+  app draws the chart from checked values with no charting library, and the model sees
+  only counts and ranges, never the file's data. Charts from a file need `preview_data` set
+  to *Allow*, and bar and pie charts take one value per category. On by default; turn it off or change its
+  permission in the new *Settings → Artifacts* section or a chat's ⚒ Tools menu; agents use
+  it once you add it — see the [feature guide](docs/features.md#charts).
+- **Providers**: xAI (Grok) is a native provider type: add a connection with an xAI Console
+  API key and pick from the models your key can call, with vision and reasoning flags taken
+  from xAI's model listing. Runs use the Responses API statelessly (`store: false`), stream
+  replies and tool calls, and replay each turn's encrypted reasoning items from local
+  storage so Grok keeps its earlier thinking across turns and tool calls.
 - **Platform**: An `opengent` command line for headless use: list models and MCP connections,
   run a prompt or an agent (reply on stdout, or run events as JSON lines), choose a chat's
   servers and tools with `--mcp` / `--tool` / `--no-mcp`, and add, list or remove agent
@@ -24,28 +65,26 @@ under *Unreleased*.
   otherwise. Ctrl-C or a termination signal cancels a run cleanly. It isn't in the release
   downloads yet: build it with `cargo install --path crates/cli --locked` — see the
   [command-line guide](docs/cli.md).
-
 - **Platform**: A Settings dialog for app-wide preferences, opened from *Settings* in the
   sidebar or with ⌘, / Ctrl+,. Its *General* section shows the version, the data folder and
   where secrets are stored; *Providers* and *Connections* are listed there too. Preferences
   are saved in `settings.json` in the data folder; a damaged file is set aside and the app
   starts with defaults.
-
-- **Chat**: Models now know your OS, time zone and when each of your messages was sent, so
-  they can answer date and time questions — in chats, agents and scheduled runs. On by
-  default; turn it off with *Share environment with models* in *Settings → General*.
-
 - **Platform**: Settings → Appearance lets you keep the app in light or dark mode regardless
   of the OS setting, or follow the system (the default). The change applies immediately and
   is remembered.
-
-- **Providers**: xAI (Grok) is a native provider type: add a connection with an xAI Console
-  API key and pick from the models your key can call, with vision and reasoning flags taken
-  from xAI's model listing. Runs use the Responses API statelessly (`store: false`), stream
-  replies and tool calls, and replay each turn's encrypted reasoning items from local
-  storage so Grok keeps its earlier thinking across turns and tool calls.
+- **Chat**: Models now know your OS, time zone and when each of your messages was sent, so
+  they can answer date and time questions — in chats, agents and scheduled runs. On by
+  default; turn it off with *Share environment with models* in *Settings → General*.
+- **Platform**: The macOS and Windows installs now include OpenGent's license files
+  (`LICENSE-MIT`, `LICENSE-APACHE`) in a `licenses` folder, the Windows installers show the
+  license before installing, and the app's macOS info and Windows file properties carry the
+  copyright. Notices for third-party dependencies are still to come.
 
 ### Changed
+
+- **Chat**: Deleting a chat also deletes its native tools workspace (the files tools wrote
+  and the copies of its attachments).
 
 - **Platform**: ⌘, / Ctrl+, opens Settings instead of Providers; Providers is one click away
   in its list and keeps its own sidebar button. Tab now stays inside open dialogs, and closing
@@ -68,8 +107,26 @@ under *Unreleased*.
 - **Platform**: Windows PDF page images now stay within their requested dimensions and pixel
   limit on high-DPI displays.
 
+- **Tools**: Clicking a button in the ⚒ Tools menu, such as a connection's expand arrow, no
+  longer sends the message you were typing.
+
 - **Chat**: A reply stopped because nobody was listening any more (for example the window
   went away mid-reply) is now saved as stopped rather than interrupted.
+
+- **Tools**: Retrying or editing a message now deletes the charts from the replies it
+  replaces, and a chart from a reply that was stopped or failed before the chart was saved
+  into it is deleted too. Charts like these that are already stored are removed the next
+  time the app or the command line starts.
+
+- **Platform**: `LICENSE-APACHE` now contains the unmodified Apache License 2.0 text; two
+  reworded sentences (in the patent and warranty sections) are restored. `LICENSE-MIT`
+  credits Sam Kerr and the OpenGent contributors.
+
+### Security
+
+- **Platform**: The bundled `cookie` crate (pulled in by Tauri) is updated to 0.18.3 for
+  RUSTSEC-2026-0594 (repeated private-cookie nonces after `fork`). OpenGent was not
+  affected: it doesn't enable or use private cookies and never forks.
 
 ## 0.2.2 — 2026-11-21
 

@@ -43,11 +43,14 @@ matter:
 | **Secrets** | Any path that leaks an API key, token, or secret env/header value to the webview, logs, SQLite, `mcp.json`, or an unintended endpoint. Secrets should only ever exist in the OS keychain and in Rust memory. |
 | **Tool permissions** | Bypassing *Always allow / Ask / Block* enforcement: a tool running without the approval it requires, a blocked tool reaching the model, or an *Always allow* grant surviving a change to the tool's definition. |
 | **Process spawning** | Starting or changing a stdio MCP server without the native confirmation dialog, environment leakage beyond the allow-list, or child processes outliving their connection. |
+| **Commands** | `run_command` offered or run while native tools are off, while it is disabled in Settings, the chat or the agent, or while no sandbox enforces it and *Run commands without a sandbox* is off; that switch turned on without the native confirmation dialog (from the webview, a settings write or the command line); a command running without the approval its permission requires; an enforcing sandbox silently falling back to an unsandboxed launch; app environment variables (API keys, tokens, anything beyond the documented allow-list) reaching a command; or a command's processes outliving its timeout, cancellation or end — except one that detaches itself from its process group. |
 | **Webview** | Escaping the CSP or capability set to get shell, filesystem, or network access from the UI. |
 | **Network** | Plain HTTP accepted for a non-loopback host, redirects followed on provider or remote MCP connections, or TLS verification bypassed without the user choosing it. |
 | **Dependencies** | A known vulnerability in a pinned dependency that is reachable from OpenGent. |
 | **Attachments** | A file the user attaches that leads to code execution through OpenGent's own handling, a read or write outside the attachments directory, or memory or disk use beyond the documented limits while it is imported. |
 | **Command line** | The `opengent` binary running a tool the app's stored permissions wouldn't (an *Ask* tool without the user's answer, a *Disable*d tool, an *Allow* whose definition changed), creating trust the app didn't grant (a new signature pin, accepted server instructions, a widened chat or agent scope), writing `providers.json` / `mcp.json` / `settings.json`, accepting or printing a secret, or terminal output that lets model or tool text disguise an approval prompt. |
+| **Native tools** | A built-in file tool reading or writing outside the chat's workspace and the folders granted to that chat or agent (through `..`, an absolute or drive path, an alias, or a symlink), writing to a read-only folder, a folder switched to read-write without the native confirmation dialog, a granted folder path or a host path reaching the model, a folder path supplied by the webview instead of the native picker, or a built-in tool running when it is turned off or disabled in Settings (which no chat or agent can override), in the chat or for the agent. |
+| **Charts** | A chart's `data_file` read outside the workspace and granted folders, or when native tools are off for the run or `preview_data` isn't set to Allow; a value from a chart's data file quoted in a tool error; model-authored chart text rendered as markup or script; a chart shown from an MCP server's result or from another chat; or `create_chart` running when it is turned off or disabled in Settings. |
 
 **Out of scope (by design):**
 
@@ -56,6 +59,16 @@ matter:
 - Unencrypted local chat data. It relies on OS account isolation and disk encryption;
   per-chat encryption is a planned feature.
 - Attacks that need an already-compromised user account or a malicious local administrator.
+- What an unsandboxed command does. With *Run commands without a sandbox* on, `run_command`
+  runs with your account's full privileges and the workspace, folder and network limits do
+  not apply to it; a prompt-injected command is the main risk, and approval (*Ask*, the
+  default for this tool) is the safeguard. A process that detaches from its process group
+  (Unix `setsid`, for example) can outlive the command.
+- Native tools inside what you granted: a read-write folder (and the workspace) can be
+  changed or overwritten by the model as permitted, and file contents tools read go to the
+  model provider. Another local program swapping a granted folder's contents for a symlink
+  at the moment a tool writes is a known race, not an in-scope escape (it needs code
+  already running as you). Workspaces have no total size quota.
 
 **Untrusted PDFs.** An attached PDF is parsed and rasterized by the operating system's
 renderer — CoreGraphics on macOS, Windows.Data.Pdf on Windows — and by nothing else:
